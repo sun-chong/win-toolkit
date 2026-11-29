@@ -1,17 +1,19 @@
 <#
 .SYNOPSIS
-    什么值得买好价排行终端速览
+    什么值得买好价热榜终端速览
 
 .DESCRIPTION
-    抓取什么值得买（smzdm.com）首页「好价排行榜」轮播区块（服务端直出的静态
-    HTML，固定 30 条），在终端显示排名、商品名与价格说明。
+    抓取什么值得买榜单页（www.smzdm.com/top/）「好价热榜」综合榜，
+    在终端显示排名、商品名与价格说明。榜单共 100 条，其中 HTML 首屏只
+    渲染前 20 条，完整条目保存在页面内嵌的 Nuxt SSR 载荷
+    （script#__NUXT_DATA__）中，因此解析该载荷而非 DOM 卡片。
     商品名渲染为终端超链接（OSC 8，需 Windows Terminal 等现代终端支持），
-    点击即用浏览器打开该好价的详情页。默认显示 20 条，可用 -c 调整（最多 30）。
+    点击即用浏览器打开该好价的详情页。默认显示 20 条，可用 -c 调整（最多 100）。
 
 .PARAMETER Count
-    显示条数，取值 1-30，默认 20。
+    显示条数，取值 1-100，默认 20。
     短参数：-c
-    示例：-c 30
+    示例：-c 100
 
 .PARAMETER Help
     显示帮助信息
@@ -19,20 +21,20 @@
 
 .EXAMPLE
     smzdm
-    显示前 20 条好价排行
+    显示前 20 条好价热榜
 
 .EXAMPLE
-    smzdm -c 30
-    显示全部 30 条好价排行
+    smzdm -c 100
+    显示全部 100 条好价热榜
 
 .NOTES
     Author: SUNC
-    Version: 1.0.1
+    Version: 1.1.0
 #>
 
 param(
     [Alias("c")]
-    [ValidateRange(1, 30)]
+    [ValidateRange(1, 100)]
     [int]$Count = 20,
 
     [Alias("h")]
@@ -58,13 +60,11 @@ if ($Help) {
 # ============================================
 # 配置区域 — 按需修改
 # ============================================
-$HomePageUrl = "https://www.smzdm.com/"
+$RankPageUrl = "https://www.smzdm.com/top/"
 $UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-# 好价轮播区块的起止标记（区块固定位于「好价」tab 下，其后是「社区」tab）
-$BlockStartMark = "feed-hot-item feed-hot-item-haojia"
-$BlockEndMark = "feed-hot-item feed-hot-item-shequ"
-$CardSplitMark = '<div class="feed-hot-card">'
+# 好价热榜在 Nuxt 载荷中的卡片集合键前缀（键形如 haojia|67|12）
+$CardKeyPrefix = "haojia|"
 
 # OSC 8 超链接转义字符（终止符用标准 ST=ESC \，兼容性优于 BEL）
 $Esc = [char]27
@@ -94,50 +94,86 @@ function Trim-ToDisplayWidth {
     return $trimmed + "…"
 }
 
+# 解析 Nuxt SSR 载荷（__NUXT_DATA__）中的 devalue 引用：
+# 非负整数为扁平数组下标，负数为 undefined/hole 等哨兵值
+function Resolve-NuxtRef {
+    param([object[]]$Payload, [object]$Value)
+    if (($Value -is [int] -or $Value -is [long]) -and $Value -ge 0) {
+        if ($Value -ge $Payload.Count) { return $null }
+        return $Payload[$Value]
+    }
+    if ($Value -is [int] -or $Value -is [long]) { return $null }
+    return $Value
+}
+
 try {
     # 经临时文件中转读取，确保按 UTF-8 解码，不依赖响应头 charset 探测
-    $tempFile = Join-Path ([IO.Path]::GetTempPath()) "smzdm-homepage.html"
-    Invoke-WebRequest -Uri $HomePageUrl -Headers @{
+    $tempFile = Join-Path ([IO.Path]::GetTempPath()) "smzdm-top.html"
+    Invoke-WebRequest -Uri $RankPageUrl -Headers @{
         "User-Agent" = $UserAgent
         "Referer"    = "https://www.smzdm.com/"
     } -TimeoutSec 20 -OutFile $tempFile
     $html = [IO.File]::ReadAllText($tempFile, [Text.Encoding]::UTF8)
 } catch {
-    Write-ToolkitMessage -Kind Error -Text "首页请求失败：$($_.Exception.Message)"
+    Write-ToolkitMessage -Kind Error -Text "排行榜页请求失败：$($_.Exception.Message)"
     Write-ToolkitMessage -Color DarkGray -Text "请检查网络连接或稍后重试"
     exit 1
 }
 
-# 定位好价排行榜区块并按卡片切块
-$start = $html.IndexOf($BlockStartMark)
-$end = $html.IndexOf($BlockEndMark, [Math]::Max($start, 0))
-if ($start -lt 0 -or $end -lt 0) {
-    Write-ToolkitMessage -Kind Error -Text "未在首页中定位到好价排行榜区块，页面结构可能已变更"
+# 完整榜单只存在于 Nuxt SSR 载荷中（HTML 首屏仅渲染前 20 条）
+if ($html -cnotmatch '(?s)<script[^>]*id="__NUXT_DATA__"[^>]*>(.*?)</script>') {
+    Write-ToolkitMessage -Kind Error -Text "未在排行榜页面中找到榜单数据（__NUXT_DATA__），页面结构可能已变更"
     exit 1
 }
-$blocks = $html.Substring($start, $end - $start) -split $CardSplitMark | Select-Object -Skip 1
+try {
+    $payload = $matches[1] | ConvertFrom-Json
+} catch {
+    Write-ToolkitMessage -Kind Error -Text "榜单数据解析失败，页面结构可能已变更"
+    exit 1
+}
 
-# 每张卡片提取：详情链接 / 商品名 / 价格说明
+# 卡片集合位于 ranking-page 数据的 cards 映射中，按「主题|tab|排序」组织
+$cardsMap = $null
+foreach ($node in $payload) {
+    if ($node -isnot [pscustomobject]) { continue }
+    $cardsProp = $node.PSObject.Properties['cards']
+    if ($cardsProp) { $cardsMap = Resolve-NuxtRef $payload $cardsProp.Value; break }
+}
+$cardKeys = @($cardsMap.PSObject.Properties.Name | Where-Object { $_ -and $_.StartsWith($CardKeyPrefix) })
+if ($cardKeys.Count -ne 1) {
+    Write-ToolkitMessage -Kind Error -Text "未在榜单数据中唯一定位到好价热榜条目（匹配 $($cardKeys.Count) 个），页面结构可能已变更"
+    exit 1
+}
+$cardRefs = Resolve-NuxtRef $payload $cardsMap.($cardKeys[0])
+
+# 每条卡片提取：详情链接 / 商品名 / 价格说明（无价格时取文本说明）
 $items = @()
-foreach ($block in $blocks) {
-    $href = [regex]::Match($block, 'href="(https://www\.smzdm\.com/p/\d+/)"').Groups[1].Value
-    $title = [regex]::Match($block, 'feed-hot-title">([^<]+)</div>').Groups[1].Value
-    $price = [regex]::Match($block, 'z-highlight">([^<]+)</span>').Groups[1].Value
-    if ($href -and $title) {
-        $items += [pscustomobject]@{
-            Url   = $href
-            Title = [Net.WebUtility]::HtmlDecode($title).Trim()
-            Price = [Net.WebUtility]::HtmlDecode($price).Trim()
-        }
+foreach ($ref in $cardRefs) {
+    $card = Resolve-NuxtRef $payload $ref
+    $url = [string](Resolve-NuxtRef $payload $card.url)
+    $title = [string](Resolve-NuxtRef $payload $card.title)
+    if (-not $url -or -not $title) { continue }
+
+    $price = -join ($card.coinUnit, $card.priceInteger, $card.priceDecimal |
+        ForEach-Object { Resolve-NuxtRef $payload $_ })
+    # 价格数字字段为空时（部分条目只有价格说明文本），回退到 deal.priceText
+    if (-not ((Resolve-NuxtRef $payload $card.priceInteger) -or (Resolve-NuxtRef $payload $card.priceDecimal))) {
+        $deal = Resolve-NuxtRef $payload $card.deal
+        $price = [string](Resolve-NuxtRef $payload $deal.priceText)
     }
+
+    $items += [pscustomobject]@{
+        Url   = $url.Trim()
+        Title = [Net.WebUtility]::HtmlDecode($title).Trim()
+        Price = [Net.WebUtility]::HtmlDecode($price).Trim()
+    }
+    if ($items.Count -ge $Count) { break }
 }
 
 if ($items.Count -eq 0) {
-    Write-ToolkitMessage -Kind Error -Text "未能从好价排行榜区块解析出条目，页面结构可能已变更"
+    Write-ToolkitMessage -Kind Error -Text "未能从榜单数据中解析出条目，页面结构可能已变更"
     exit 1
 }
-
-$items = @($items | Select-Object -First $Count)
 
 # 商品名列宽：最长条目宽度与 52 列取小，保证列表不失控
 $titleWidth = ($items | ForEach-Object { Get-DisplayWidth $_.Title } | Measure-Object -Maximum).Maximum
@@ -145,7 +181,7 @@ if ($titleWidth -gt 52) { $titleWidth = 52 }
 $rankWidth = ("$($items.Count)").Length + 1
 
 Write-Host ""
-Write-ToolkitMessage -Kind Info -Text "什么值得买 · 好价排行 · $(Get-Date -Format 'HH:mm')"
+Write-ToolkitMessage -Kind Info -Text "什么值得买 · 好价热榜 · $(Get-Date -Format 'HH:mm')"
 Write-Host ""
 
 $rank = 0
