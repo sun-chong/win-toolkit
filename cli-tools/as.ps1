@@ -15,7 +15,7 @@
     时退化为逐个打开网址，不算失败。名称启动同时匹配用户与机器开始菜单的 .lnk 快捷
     方式和商店应用（Get-StartApps 中 AppID 含 ! 的 UWP 条目）：先按名称精确匹配，
     无精确命中时改用子串匹配；无命中或多候选时该项失败，失败原因列出候选。命中 .lnk
-    时直接启动快捷方式并解析目标供窗口等待；命中 UWP 时用 explorer.exe 启动
+    时经 explorer.exe 启动快捷方式并解析目标供窗口等待；命中 UWP 时用 explorer.exe 启动
     shell:AppsFolder\<AppID>，不等待窗口、不参与置顶（配置 topMost 时警告跳过）。
 
     vscode 的 path 直接以 code -n 打开新窗口；name 匹配 VS Code 最近打开目录，目录名
@@ -78,7 +78,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.6.1
+    Version: 1.6.2
 #>
 
 param(
@@ -147,7 +147,7 @@ $helpSections = @(
         '不执行等待，也不替代相邻间隔，按普通项规则使用顶层 delayMs。'
         '名称启动同时扫描用户与机器开始菜单的 .lnk 和商店应用（Get-StartApps 中 AppID 含 ! 的 UWP 条目）：'
         '名称精确匹配优先，否则子串匹配；无命中或多候选时该项失败，候选会写进失败原因（.lnk 显示路径，UWP 显示名称与 AppID）。'
-        '命中 .lnk 时直接启动快捷方式并解析目标供窗口等待；命中 UWP 时用 explorer.exe 启动 shell:AppsFolder\<AppID>，'
+        '命中 .lnk 时经 explorer.exe 启动快捷方式并解析目标供窗口等待；命中 UWP 时用 explorer.exe 启动 shell:AppsFolder\<AppID>，'
         '不等待窗口、不参与置顶（topMost 时警告跳过）；Get-StartApps 调用失败只警告，名称启动继续使用 .lnk。'
         '路径启动要求 .exe 或 .lnk 且路径存在；.lnk 同样解析目标以推导进程名。'
         '路径会先展开 %VAR% 环境变量；相对路径相对启动配置所在目录解析（默认与命名配置都在 cli-tools，因此通常即相对 cli-tools）。'
@@ -2048,8 +2048,10 @@ function Invoke-AsItem {
             }
 
             try {
-                # 直接启动 .lnk/.exe，保留快捷方式自身的参数与起始位置
-                Start-Process -FilePath $launch.LaunchPath -ErrorAction Stop
+                # 经 explorer.exe 打开 .lnk/.exe：快捷方式自身的参数与起始位置仍由 ShellExecute
+                # 解析，但新进程不继承 as 所在终端的控制台，避免其日志持续写回终端
+                $explorer = Join-Path $env:SystemRoot 'explorer.exe'
+                Start-Process -FilePath $explorer -ArgumentList ('"{0}"' -f $launch.LaunchPath) -ErrorAction Stop
             } catch {
                 return [PSCustomObject]@{ Success = $false; Message = "启动失败：$($_.Exception.Message)"; Warning = '' }
             }

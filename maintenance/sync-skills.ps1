@@ -47,7 +47,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.8.1
+    Version: 1.8.2
 #>
 
 param(
@@ -210,8 +210,8 @@ function New-SafeJunction {
     .SYNOPSIS
         创建目录联接；目标已存在时先安全清理
     .DESCRIPTION
-        已存在的链接只删除链接本身（不触碰目标内容），
-        已存在的实体目录则重命名为 .bak-<时间戳> 保留。
+        已存在的链接只删除链接本身（不触碰目标内容）；
+        已存在的实体目录视为异常状态，直接抛错阻断，不备份也不覆盖。
     #>
     param(
         [Parameter(Mandatory = $true)][string]$LinkPath,
@@ -229,8 +229,9 @@ function New-SafeJunction {
             # 只删除重解析点本身；用 .NET 而非 Remove-Item -Recurse，后者会连带删除目标内容
             [System.IO.Directory]::Delete($LinkPath, $false)
         } else {
-            $backupName = (Split-Path $LinkPath -Leaf) + ".bak-" + (Get-Date -Format "yyyyMMddHHmmss")
-            Rename-Item -Path $LinkPath -NewName $backupName -Force
+            # 实体目录说明该 skill 已由 npx 等方式安装过，覆盖会丢失原始副本；
+            # 直接阻断并交由人工确认，禁止自动备份或删除
+            throw "目标已存在且不是目录联接，拒绝覆盖：$LinkPath"
         }
     }
 
