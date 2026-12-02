@@ -44,6 +44,20 @@
         "%USERPROFILE%\\projects\\my-project\\.claude\\agents",
         "%USERPROFILE%\\projects\\my-project\\.pi\\agents"
       ]
+    },
+
+    {
+      // 多源目录分发示例：一个 root 下把多个 Skill 目录镜像到同一目标。
+      //   - 目录按镜像同步：目标同名目录会先清空再复制，源里删掉的文件不会残留
+      //   - 落点为 <destination>\<源目录名>
+      //   - exclude 省略时默认排除 __pycache__、*.pyc、.git、.DS_Store
+      "name": "项目 Skills",
+      "root": "%USERPROFILE%\\03-toolkit\\ai-assets\\skills",
+      "sources": ["db-schema-design", "db-schema-review"],
+      "destinations": [
+        "%USERPROFILE%\\.orca\\bots\\dbdesign\\skills"
+      ],
+      "exclude": ["__pycache__", "*.pyc"]
     }
   ]
 }
