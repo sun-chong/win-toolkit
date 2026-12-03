@@ -6,7 +6,11 @@
     从 cc-switch 数据库读取当天请求日志，统计 Token 总量、按小时趋势曲线与
     各供应商用量，以彩色面积图直接打印到当前终端。
     Token 口径为 input + output + cache_read + cache_creation，与 cc-switch 界面一致。
-    统计完成后可选择打开 cc-switch 桌面应用。
+    统计完成后默认询问是否打开 cc-switch 桌面应用；指定 -NoOpen 时跳过询问，直接结束。
+
+.PARAMETER NoOpen
+    统计完成后不询问是否打开 cc-switch，直接结束
+    短参数：-n
 
 .PARAMETER Help
     显示帮助信息
@@ -16,12 +20,19 @@
     cctk
     显示今日 Token 消耗趋势与供应商分布
 
+.EXAMPLE
+    cctk -n
+    显示今日 Token 消耗趋势，不询问是否打开 cc-switch
+
 .NOTES
     Author: SUNC
-    Version: 1.0.3
+    Version: 1.1.0
 #>
 
 param(
+    [Alias("n")]
+    [switch]$NoOpen,
+
     [Alias("h")]
     [switch]$Help
 )
@@ -44,14 +55,17 @@ $helpSections = @(
         'Token 口径为 input + output + cache_read + cache_creation。'
     ) }
     @{ Title = '使用方式'; Lines = @(
-        '直接运行脚本查看今日消耗；统计完成后可选择打开 cc-switch'
+        '直接运行脚本查看今日消耗；默认询问是否打开 cc-switch，-NoOpen 时跳过询问'
     ) }
     @{ Title = '参数'; Lines = @(
+        '-NoOpen, -n'
+        '    统计完成后不询问是否打开 cc-switch，直接结束'
         '-Help, -h'
         '    显示帮助信息'
     ) }
     @{ Title = '示例'; Lines = @(
         'cctk                显示今日 Token 消耗趋势与供应商分布'
+        'cctk -n             同上，但不询问是否打开 cc-switch'
     ) }
 )
 
@@ -210,17 +224,6 @@ try {
         return
     }
 
-    # cc-switch 可执行文件路径：读跨脚本配置，支持 %LOCALAPPDATA% 等环境变量
-    $config = Get-ToolkitConfig
-    $ccSwitchExe = if ($config.ContainsKey('CcSwitchExePath') -and $config.CcSwitchExePath) {
-        [string]$config.CcSwitchExePath
-    }
-    else {
-        '%LOCALAPPDATA%\Programs\CC Switch\cc-switch.exe'
-    }
-    $ccSwitchExe = Resolve-ToolkitPathValue -Path $ccSwitchExe
-    $exeAvailable = Test-Path -LiteralPath $ccSwitchExe
-
     $data = Get-CctkUsage -DatabasePath $dbPath
 
     Write-Host ''
@@ -311,6 +314,20 @@ try {
     Write-Host ''
 
     # 交互：打开 cc-switch
+    # -NoOpen：跳过询问与「未找到」提示，直接结束
+    if ($NoOpen) { return }
+
+    # cc-switch 可执行文件路径：读跨脚本配置，支持 %LOCALAPPDATA% 等环境变量
+    $config = Get-ToolkitConfig
+    $ccSwitchExe = if ($config.ContainsKey('CcSwitchExePath') -and $config.CcSwitchExePath) {
+        [string]$config.CcSwitchExePath
+    }
+    else {
+        '%LOCALAPPDATA%\Programs\CC Switch\cc-switch.exe'
+    }
+    $ccSwitchExe = Resolve-ToolkitPathValue -Path $ccSwitchExe
+    $exeAvailable = Test-Path -LiteralPath $ccSwitchExe
+
     if ($exeAvailable -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
         $answer = Read-Host '打开 cc-switch？（y/N）'
         if ($answer -match '^\s*[yY]\s*$') {
