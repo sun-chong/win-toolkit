@@ -6,7 +6,11 @@
     从 magpie 的 usage.jsonl 读取当天请求日志，统计 Token 总量、按小时趋势曲线与
     各供应商用量，以彩色面积图直接打印到当前终端。
     Token 口径为 in + out + cache_read + cache_write，与 magpie 用量口径一致。
-    统计完成后可选择打开 magpie 桌面应用。
+    统计完成后默认询问是否打开 magpie 桌面应用；指定 -NoOpen 时跳过询问，直接结束。
+
+.PARAMETER NoOpen
+    统计完成后不询问是否打开 magpie，直接结束
+    短参数：-n
 
 .PARAMETER Help
     显示帮助信息
@@ -16,12 +20,19 @@
     mptk
     显示今日 Token 消耗趋势与供应商分布
 
+.EXAMPLE
+    mptk -n
+    显示今日 Token 消耗趋势，不询问是否打开 magpie
+
 .NOTES
     Author: SUNC
-    Version: 1.0.1
+    Version: 1.1.0
 #>
 
 param(
+    [Alias("n")]
+    [switch]$NoOpen,
+
     [Alias("h")]
     [switch]$Help
 )
@@ -44,14 +55,17 @@ $helpSections = @(
         'Token 口径为 in + out + cache_read + cache_write。'
     ) }
     @{ Title = '使用方式'; Lines = @(
-        '直接运行脚本查看今日消耗；统计完成后可选择打开 magpie'
+        '直接运行脚本查看今日消耗；默认询问是否打开 magpie，-NoOpen 时跳过询问'
     ) }
     @{ Title = '参数'; Lines = @(
+        '-NoOpen, -n'
+        '    统计完成后不询问是否打开 magpie，直接结束'
         '-Help, -h'
         '    显示帮助信息'
     ) }
     @{ Title = '示例'; Lines = @(
         'mptk                显示今日 Token 消耗趋势与供应商分布'
+        'mptk -n             同上，但不询问是否打开 magpie'
     ) }
 )
 
@@ -266,12 +280,6 @@ try {
     }
     $providersPath = Join-Path (Split-Path -Parent $usagePath) 'providers.json'
 
-    # magpie 可执行文件路径：读跨脚本配置，支持 %LOCALAPPDATA% 等环境变量
-    $magpieExe = [string](Get-ToolkitConfig).MagpieExePath
-    if (-not $magpieExe) { $magpieExe = '%LOCALAPPDATA%\Programs\magpie\magpie.exe' }
-    $magpieExe = Resolve-ToolkitPathValue -Path $magpieExe
-    $exeAvailable = Test-Path -LiteralPath $magpieExe
-
     $data = Get-MptkUsage -UsagePath $usagePath -ProvidersPath $providersPath
 
     Write-Host ''
@@ -362,6 +370,15 @@ try {
     Write-Host ''
 
     # 交互：打开 magpie
+    # -NoOpen：跳过询问与「未找到」提示，直接结束
+    if ($NoOpen) { return }
+
+    # magpie 可执行文件路径：读跨脚本配置，支持 %LOCALAPPDATA% 等环境变量
+    $magpieExe = [string](Get-ToolkitConfig).MagpieExePath
+    if (-not $magpieExe) { $magpieExe = '%LOCALAPPDATA%\Programs\magpie\magpie.exe' }
+    $magpieExe = Resolve-ToolkitPathValue -Path $magpieExe
+    $exeAvailable = Test-Path -LiteralPath $magpieExe
+
     if ($exeAvailable -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
         $answer = Read-Host '打开 magpie？（y/N）'
         if ($answer -match '^\s*[yY]\s*$') {
