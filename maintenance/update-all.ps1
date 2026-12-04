@@ -17,6 +17,7 @@
     所有阶段执行完毕后，脚本固定追加一个 Temp 清理阶段（删除超过 7 天的临时文件）。
 
     需要超时保护的命令通过 Invoke-Update 执行，失败后继续后续任务，末尾汇总失败项。
+    失败时额外显示子进程 stderr 的首条非空行（截断 200 字符），成功时保持静默。
     联网操作前自动探测可用代理并写入 http_proxy / https_proxy——git、node、npm
     都不读 Windows 系统代理设置，缺失这两个变量时会绕过代理直连。
 
@@ -42,7 +43,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 2.0.0
+    Version: 2.1.0
 #>
 
 param(
@@ -105,11 +106,22 @@ function Invoke-Update {
     Write-Host ''
     Write-ToolkitMessage -Kind Info -Text "$description （超时 $TimeoutSeconds 秒）..."
 
+    # 只保留首条 stderr 非空行，失败时作为简短原因显示；成功时完全静默
+    $errorLines = [System.Collections.Generic.List[string]]::new()
+    $onOutput = {
+        param($Line, $Stream)
+        if ($Stream -eq 'Error' -and
+            -not [string]::IsNullOrWhiteSpace($Line) -and
+            $errorLines.Count -eq 0) {
+            $errorLines.Add($Line.Trim())
+        }
+    }.GetNewClosure()
+
     $result = if ($Command -is [scriptblock]) {
-        Invoke-WithTimeout -ScriptBlock $Command -TimeoutSeconds $TimeoutSeconds
+        Invoke-ChildProcess -ScriptBlock $Command -TimeoutSeconds $TimeoutSeconds -OnOutput $onOutput
     }
     else {
-        Invoke-WithTimeout -Command $Command -TimeoutSeconds $TimeoutSeconds
+        Invoke-ChildProcess -Command $Command -TimeoutSeconds $TimeoutSeconds -OnOutput $onOutput
     }
 
     if ($result.TimedOut) {
@@ -125,6 +137,11 @@ function Invoke-Update {
     }
 
     Write-ToolkitMessage -Kind Error -Text "$description 失败（退出码：$($result.ExitCode)）"
+    if ($errorLines.Count -gt 0) {
+        $reason = $errorLines[0]
+        if ($reason.Length -gt 200) { $reason = $reason.Substring(0, 197) + '...' }
+        Write-ToolkitMessage -Color DarkGray -Text "  原因：$reason"
+    }
     $FailedUpdates.Add($description)
     return
 }
@@ -219,6 +236,13 @@ function Invoke-UpdateStage {
     }
     else {
         $StageTimeoutSeconds
+    }
+
+    # Invoke-ChildProcess 接受 0 表示不限时；阶段级越界值回退到顶层默认值，
+    # 保持旧 Invoke-WithTimeout（1..86400）拒绝 0 的语义，避免永久等待。
+    if ($stageTimeout -lt 1 -or $stageTimeout -gt 86400) {
+        Write-ToolkitMessage -Kind Warning -Text "警告：阶段 $($Stage.title) 的 timeoutSeconds=$stageTimeout 超出 1..86400，改用 $StageTimeoutSeconds 秒"
+        $stageTimeout = $StageTimeoutSeconds
     }
 
     Write-Stage $Stage.title
