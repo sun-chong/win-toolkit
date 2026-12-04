@@ -29,10 +29,15 @@
 /.omo/
 
 .archive/
+/.local/
 /docs/
 /inputs/
 /outputs/
 skills-lock.json
+
+# Orca worktree 配置
+/orca.yaml
+/.worktreeinclude
 
 # 凭据、环境配置与私钥
 .env
