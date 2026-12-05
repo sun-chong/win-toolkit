@@ -22,8 +22,8 @@
     旧目标失败，会报错并显示旧目标的保留路径。
     目标同名项是 Junction/符号链接时只删除链接本身，不删除链接指向的内容。
     安全校验会解析源与目标路径中的 Junction/符号链接（含相对链接目标，循环链接按
-    深度上限报错），拒绝真实路径相同或互为祖先；link 模式下目标叶名已是指向源的
-    链接时按幂等替换处理。
+    深度上限报错），拒绝真实路径相同或互为祖先；link 模式下目标叶名已是正确指向
+    源的 Junction 时按幂等成功处理，不重复替换。
     copy 模式不支持源目录内的 Junction/符号链接，检测到会明确报错并建议改用
     mode: link 或从源中移除链接，不会静默生成空目录。
     覆盖或删除只读目标前会清除 ReadOnly 属性；HardLink 与源共享文件属性，
@@ -227,6 +227,36 @@ function Get-NormalizedDistributionPath {
     return $full.TrimEnd('\', '/')
 }
 
+function Test-DistributionPathIsWithin {
+    <#
+    .SYNOPSIS
+        判断路径是否等于父路径或位于其下
+    .DESCRIPTION
+        统一处理盘符根与 UNC 根末尾自带分隔符的情况，避免拼接出 C:\\ 而漏判。
+    .PARAMETER Path
+        待判断的路径
+    .PARAMETER Parent
+        期望的父路径
+    .NOTES
+        Author: SunChong
+        Version: 1.0.0
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Parent
+    )
+
+    $normalizedPath = Get-NormalizedDistributionPath -Path $Path
+    $normalizedParent = Get-NormalizedDistributionPath -Path $Parent
+    if ($normalizedPath -eq $normalizedParent) { return $true }
+
+    $prefix = $normalizedParent
+    if (-not ($prefix.EndsWith('\') -or $prefix.EndsWith('/'))) {
+        $prefix += [System.IO.Path]::DirectorySeparatorChar
+    }
+    return $normalizedPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 function Resolve-DistributionRealPath {
     <#
     .SYNOPSIS
@@ -259,7 +289,16 @@ function Resolve-DistributionRealPath {
 
     for ($i = 0; $i -lt $segments.Count; $i++) {
         $candidate = Join-Path $current $segments[$i]
-        $item = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        $item = $null
+        try {
+            $item = Get-Item -LiteralPath $candidate -Force -ErrorAction Stop
+        } catch [System.Management.Automation.ItemNotFoundException] {
+            # 仅明确的“不存在”允许把余下路径原样拼接
+            $item = $null
+        } catch {
+            # 权限、解析等异常必须失败关闭，不能当作不存在而跳过安全检查
+            throw "解析路径组件失败：$candidate — $($_.Exception.Message)"
+        }
 
         if ($null -ne $item -and $item.LinkType -in @('Junction', 'SymbolicLink')) {
             $linkTarget = $null
@@ -336,14 +375,14 @@ function Assert-SafeDistributionTarget {
         先按文本路径拒绝源与目标相同、互为祖先；再把源与目标父目录逐段解析为
         真实路径（展开 Junction/符号链接），拒绝解析后的重叠。
         目标叶名可能是即将被替换的链接，因此先只解析目标父目录再拼回叶名；
-        完整解析目标后若发现叶名链接指向源本身，仅在 link 模式
-        （-AllowTargetLinkToSource）下放行，因为后续替换只移动链接本体而不写穿。
+        完整解析目标后若发现叶名链接指向源本身，仅在 link 模式且叶名已是
+        正确 Junction 时按幂等成功放行（-AllowTargetLinkToSource）。
     .PARAMETER Source
         源路径
     .PARAMETER Target
         落点路径
     .PARAMETER AllowTargetLinkToSource
-        link 模式使用：允许目标叶名本身是指向源的链接（幂等替换）
+        link 模式使用：目标叶名已是正确指向源的 Junction 时按幂等成功处理
     .NOTES
         Author: SunChong
         Version: 2.0.0
@@ -356,16 +395,15 @@ function Assert-SafeDistributionTarget {
 
     $sourceFull = Get-NormalizedDistributionPath -Path $Source
     $targetFull = Get-NormalizedDistributionPath -Path $Target
-    $separator = [System.IO.Path]::DirectorySeparatorChar
 
     # 文本路径检查：捕获源路径本身就是最终链接等明显冲突
     if ($sourceFull -eq $targetFull) {
         throw "源与目标相同：$sourceFull"
     }
-    if ($targetFull.StartsWith($sourceFull + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (Test-DistributionPathIsWithin -Path $targetFull -Parent $sourceFull) {
         throw "目标位于源目录内：$targetFull"
     }
-    if ($sourceFull.StartsWith($targetFull + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (Test-DistributionPathIsWithin -Path $sourceFull -Parent $targetFull) {
         throw "源位于目标目录内：$sourceFull"
     }
 
@@ -386,32 +424,36 @@ function Assert-SafeDistributionTarget {
     if ($targetContainerReal -eq $sourceReal) {
         throw "源与目标相同（解析链接后）：$sourceReal"
     }
-    if ($targetContainerReal.StartsWith($sourceReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (Test-DistributionPathIsWithin -Path $targetContainerReal -Parent $sourceReal) {
         throw "目标位于源目录内（解析链接后）：$targetContainerReal"
     }
-    if ($sourceReal.StartsWith($targetContainerReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (Test-DistributionPathIsWithin -Path $sourceReal -Parent $targetContainerReal) {
         throw "源位于目标目录内（解析链接后）：$sourceReal"
     }
 
     # 完整解析目标（含叶名）。若叶名是指向源的链接，link 模式的替换流程只移动
-    # 链接本体，不写穿，因此允许；copy 模式仍拒绝，与安全审查要求一致。
+    # 链接本体，不写穿；但只有“已是正确 Junction”才按幂等成功处理，copy 仍拒绝。
     $targetReal = Resolve-DistributionRealPath -Path $targetFull
     if ($targetReal -eq $targetContainerReal) { return $false }
 
     $existingTarget = Get-Item -LiteralPath $targetFull -Force -ErrorAction SilentlyContinue
-    $targetIsLink = $null -ne $existingTarget -and $existingTarget.LinkType -in @('Junction', 'SymbolicLink')
 
     $overlapMessage = $null
     if ($targetReal -eq $sourceReal) {
         $overlapMessage = "目标链接指向源本身：$targetReal"
-    } elseif ($targetReal.StartsWith($sourceReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    } elseif (Test-DistributionPathIsWithin -Path $targetReal -Parent $sourceReal) {
         $overlapMessage = "目标链接指向源目录内的位置：$targetReal"
-    } elseif ($sourceReal.StartsWith($targetReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    } elseif (Test-DistributionPathIsWithin -Path $sourceReal -Parent $targetReal) {
         $overlapMessage = "目标链接指向源目录的祖先：$targetReal"
     }
 
     if ($null -ne $overlapMessage) {
-        if ($AllowTargetLinkToSource -and $targetIsLink -and $targetReal -eq $sourceReal) {
+        # 仅当目标叶名已是正确指向源的 Junction 时按幂等成功处理；
+        # 其他链接类型或方向不做例外，避免把任意链接误当成满足链接契约。
+        if ($AllowTargetLinkToSource -and
+            $null -ne $existingTarget -and
+            $existingTarget.LinkType -eq 'Junction' -and
+            $targetReal -eq $sourceReal) {
             return $true
         }
         throw $overlapMessage
@@ -555,14 +597,18 @@ function Copy-DirectoryMirror {
         } catch {
             $moveError = $_
             if ($null -ne $retired -and
-                $null -ne (Get-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue) -and
-                $null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
-                try {
-                    [System.IO.Directory]::Move($retired, $target)
-                    $retired = $null
-                } catch {
-                    # 恢复失败时旧目标仍在 retired 路径；把原因与路径附加到对外错误
-                    throw "新目录建立失败：$($moveError.Exception.Message)；旧目标恢复失败：$($_.Exception.Message)，旧目标保留在 $retired"
+                $null -ne (Get-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue)) {
+                if ($null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
+                    try {
+                        [System.IO.Directory]::Move($retired, $target)
+                        $retired = $null
+                    } catch {
+                        # 恢复失败时旧目标仍在 retired 路径；把原因与路径附加到对外错误
+                        throw "新目录建立失败：$($moveError.Exception.Message)；旧目标恢复失败：$($_.Exception.Message)，旧目标保留在 $retired"
+                    }
+                } else {
+                    # 目标位置被其他进程占用，无法自动恢复；必须暴露旧目标保留路径
+                    throw "新目录建立失败：$($moveError.Exception.Message)；目标位置已被占用，旧目标保留在 $retired"
                 }
             }
             throw
@@ -703,7 +749,7 @@ function New-DistributionLink {
         新链接建立后删除旧目标失败会报错并显示保留路径，不回滚已建好的链接。
         创建链接失败直接抛错，不降级为复制。
         目标为 Junction/符号链接时只删除链接本体，不触碰其指向的内容。
-        目标叶名已是指向源的链接时按幂等替换处理，不会因真实路径重叠被误拒。
+        目标叶名已是正确指向源的 Junction 时直接按成功返回，不重复替换。
     .PARAMETER Source
         源文件或目录
     .PARAMETER Destination
@@ -722,7 +768,14 @@ function New-DistributionLink {
     )
 
     $target = Get-DistributionTargetPath -Source $Source -Destination $Destination
-    $null = Assert-SafeDistributionTarget -Source $Source -Target $target -AllowTargetLinkToSource
+    $targetIsExistingJunction = Assert-SafeDistributionTarget -Source $Source -Target $target -AllowTargetLinkToSource
+    if ($targetIsExistingJunction) {
+        # 目标已是指向源的正确 Junction，无需再次替换
+        return [PSCustomObject]@{
+            Target   = $target
+            LinkType = 'Junction'
+        }
+    }
 
     $sourceFull = [System.IO.Path]::GetFullPath($Source)
     $leaf = Split-Path -Leaf $sourceFull
@@ -783,19 +836,23 @@ function New-DistributionLink {
         } catch {
             $moveError = $_
             if ($null -ne $retired -and
-                $null -ne (Get-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue) -and
-                $null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
-                try {
-                    # 新目标未建立：旧目标改名回原位，保证仍可用
-                    if ($existingIsContainer) {
-                        [System.IO.Directory]::Move($retired, $target)
-                    } else {
-                        [System.IO.File]::Move($retired, $target)
+                $null -ne (Get-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue)) {
+                if ($null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
+                    try {
+                        # 新目标未建立：旧目标改名回原位，保证仍可用
+                        if ($existingIsContainer) {
+                            [System.IO.Directory]::Move($retired, $target)
+                        } else {
+                            [System.IO.File]::Move($retired, $target)
+                        }
+                        $retired = $null
+                    } catch {
+                        # 恢复失败时旧目标仍在 retiring 路径；把原因与路径附加到对外错误
+                        throw "新链接建立失败：$($moveError.Exception.Message)；旧目标恢复失败：$($_.Exception.Message)，旧目标保留在 $retired"
                     }
-                    $retired = $null
-                } catch {
-                    # 恢复失败时旧目标仍在 retiring 路径；把原因与路径附加到对外错误
-                    throw "新链接建立失败：$($moveError.Exception.Message)；旧目标恢复失败：$($_.Exception.Message)，旧目标保留在 $retired"
+                } else {
+                    # 目标位置被其他进程占用，无法自动恢复；必须暴露旧目标保留路径
+                    throw "新链接建立失败：$($moveError.Exception.Message)；目标位置已被占用，旧目标保留在 $retired"
                 }
             }
             throw
