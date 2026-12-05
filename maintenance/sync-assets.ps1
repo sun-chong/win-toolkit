@@ -103,7 +103,8 @@ function Test-AssetsConfig {
     } elseif ($Config.distributions -isnot [System.Array]) {
         $errors.Add('distributions 必须是数组')
     } else {
-        $distributions = @($Config.distributions | Where-Object { $null -ne $_ })
+        # 保留 null 条目，交给下面的逐项校验报错，不能静默过滤
+        $distributions = @($Config.distributions)
         if ($distributions.Count -eq 0) {
             $errors.Add('配置缺少 distributions，或 distributions 为空')
         }
@@ -130,8 +131,10 @@ function Test-AssetsConfig {
             $errors.Add("$label 的 source 字段已移除；$replacement")
         }
 
-        if ([string]::IsNullOrWhiteSpace([string]$item.root)) {
+        if ($null -eq $item.PSObject.Properties['root'] -or [string]::IsNullOrWhiteSpace([string]$item.root)) {
             $errors.Add("$label 缺少 root（本项源基准目录）")
+        } elseif ($item.root -isnot [string]) {
+            $errors.Add("$label 的 root 必须是字符串")
         }
 
         if ($null -eq $item.PSObject.Properties['sources']) {
@@ -140,8 +143,13 @@ function Test-AssetsConfig {
             $errors.Add("$label 的 sources 必须是数组")
         } elseif (@($item.sources).Count -eq 0) {
             $errors.Add("$label 的 sources 为空数组")
-        } elseif (@($item.sources | Where-Object { [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0) {
-            $errors.Add("$label 的 sources 含空值")
+        } else {
+            $sourceValues = @($item.sources)
+            if (@($sourceValues | Where-Object { $null -ne $_ -and $_ -isnot [string] }).Count -gt 0) {
+                $errors.Add("$label 的 sources 只能包含字符串")
+            } elseif (@($sourceValues | Where-Object { $null -eq $_ -or [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0) {
+                $errors.Add("$label 的 sources 含空值")
+            }
         }
 
         if ($null -eq $item.PSObject.Properties['destinations']) {
@@ -150,15 +158,25 @@ function Test-AssetsConfig {
             $errors.Add("$label 的 destinations 必须是数组")
         } elseif (@($item.destinations).Count -eq 0) {
             $errors.Add("$label 的 destinations 为空数组")
-        } elseif (@($item.destinations | Where-Object { [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0) {
-            $errors.Add("$label 的 destinations 含空值")
+        } else {
+            $destinationValues = @($item.destinations)
+            if (@($destinationValues | Where-Object { $null -ne $_ -and $_ -isnot [string] }).Count -gt 0) {
+                $errors.Add("$label 的 destinations 只能包含字符串")
+            } elseif (@($destinationValues | Where-Object { $null -eq $_ -or [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0) {
+                $errors.Add("$label 的 destinations 含空值")
+            }
         }
 
         if ($null -ne $item.PSObject.Properties['exclude']) {
             if ($item.exclude -isnot [System.Array]) {
                 $errors.Add("$label 的 exclude 必须是数组")
-            } elseif (@($item.exclude | Where-Object { [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0) {
-                $errors.Add("$label 的 exclude 含空值")
+            } else {
+                $excludeValues = @($item.exclude)
+                if (@($excludeValues | Where-Object { $null -ne $_ -and $_ -isnot [string] }).Count -gt 0) {
+                    $errors.Add("$label 的 exclude 只能包含字符串")
+                } elseif (@($excludeValues | Where-Object { $null -eq $_ -or [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0) {
+                    $errors.Add("$label 的 exclude 含空值")
+                }
             }
         }
 
@@ -350,11 +368,9 @@ function Copy-DirectoryMirror {
         }
 
         $retired = $null
-        if ($targetIsLink) {
-            [System.IO.Directory]::Delete($target, $false)
-        } elseif ($null -ne $existing) {
-            # 旧目标改名让位：Directory.Move 是原子的，失败时旧目录保持完整；
-            # 不能用 Move-Item，它对目录逐项移动，遇锁定文件会半移动
+        if ($null -ne $existing) {
+            # 普通目录与链接都先原子改名让位：改名失败时旧目标保持原位，
+            # 最终替换失败时再改回；链接改名只移动链接本体，不触碰真实内容
             $retired = Join-Path $Destination (".$leaf.sync-old-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
             [System.IO.Directory]::Move($target, $retired)
         }
@@ -364,7 +380,7 @@ function Copy-DirectoryMirror {
         } catch {
             if ($null -ne $retired -and (Test-Path -LiteralPath $retired) -and -not (Test-Path -LiteralPath $target)) {
                 try { [System.IO.Directory]::Move($retired, $target) } catch {
-                    # 恢复失败时旧目录仍在 retired 路径，保留原始异常继续抛出
+                    # 恢复失败时旧目标仍在 retired 路径，保留原始异常继续抛出
                     Write-Verbose "恢复旧目标失败：$($_.Exception.Message)"
                 }
             }
@@ -372,7 +388,14 @@ function Copy-DirectoryMirror {
         }
 
         if ($null -ne $retired) {
-            Remove-Item -LiteralPath $retired -Recurse -Force -ErrorAction SilentlyContinue
+            if ($targetIsLink) {
+                # 旧目标是链接时只删除链接本体，保留其指向的真实目录
+                try { [System.IO.Directory]::Delete($retired, $false) } catch {
+                    Write-Verbose "删除旧链接失败：$($_.Exception.Message)"
+                }
+            } else {
+                Remove-Item -LiteralPath $retired -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     catch {
@@ -419,8 +442,13 @@ function Copy-DistributionFile {
     $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
     if ($null -ne $existing) {
         if ($existing.LinkType) {
-            # 目标是链接时只删除链接本体，不跟随到链接指向的数据
-            [System.IO.File]::Delete($target)
+            # 目标是链接时只删除链接本体，不跟随到链接指向的数据；
+            # 目录链接必须用 Directory.Delete，File.Delete 会被拒绝
+            if ($existing.PSIsContainer) {
+                [System.IO.Directory]::Delete($target, $false)
+            } else {
+                [System.IO.File]::Delete($target)
+            }
         } elseif ($existing.PSIsContainer) {
             throw "目标已存在且不是文件：$target"
         }
@@ -483,70 +511,86 @@ $successCount = 0
 $failCount = 0
 
 foreach ($item in @($config.distributions)) {
-    $name = if ([string]::IsNullOrWhiteSpace([string]$item.name)) { @($item.sources) -join ', ' } else { [string]$item.name }
     Write-Host ""
-    Write-ToolkitMessage -Kind Info -Text "「文件与目录」开始分发 $name"
+    $name = if ([string]::IsNullOrWhiteSpace([string]$item.name)) { @($item.sources) -join ', ' } else { [string]$item.name }
 
-    $itemRoot = Resolve-ToolkitPathValue -Path ([string]$item.root) -Base $userHome
+    # 每个条目独立异常边界：单项异常不中断后续条目
+    try {
+        Write-ToolkitMessage -Kind Info -Text "「文件与目录」开始分发 $name"
 
-    # 链接模式由后续变更实现；本版本显式报错，避免被静默当作复制
-    $itemMode = if ($null -ne $item.PSObject.Properties['mode']) { [string]$item.mode } else { 'copy' }
-    if ($itemMode -eq 'link') {
-        foreach ($destinationConfig in @($item.destinations)) {
-            if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
-            $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
-            Write-ToolkitMessage -Kind Error -Text "  ✗ $destination：mode: link 尚未实现（由后续变更提供）"
-            $failCount++
-        }
-        continue
-    }
+        $itemRoot = Resolve-ToolkitPathValue -Path ([string]$item.root) -Base $userHome
 
-    foreach ($sourceValue in @($item.sources)) {
-        $source = Resolve-ToolkitPathValue -Path ([string]$sourceValue) -Base $itemRoot
-
-        if (-not (Test-Path -LiteralPath $source)) {
+        # 链接模式由后续变更实现；本版本显式报错，避免被静默当作复制
+        $itemMode = if ($null -ne $item.PSObject.Properties['mode']) { [string]$item.mode } else { 'copy' }
+        if ($itemMode -eq 'link') {
             foreach ($destinationConfig in @($item.destinations)) {
                 if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
                 $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
-                try {
-                    $target = Get-DistributionTargetPath -Source $source -Destination $destination
-                }
-                catch {
-                    $target = $destination
-                }
-                Write-ToolkitMessage -Kind Error -Text "  ✗ $target：源不存在：$source"
+                Write-ToolkitMessage -Kind Error -Text "  ✗ $destination：mode: link 尚未实现（由后续变更提供）"
                 $failCount++
             }
             continue
         }
 
-        $isContainer = (Get-Item -LiteralPath $source -Force).PSIsContainer
-
-        foreach ($destinationConfig in @($item.destinations)) {
-            if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
-
-            $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
-            $target = $destination
+        foreach ($sourceValue in @($item.sources)) {
+            $source = [string]$sourceValue
+            # 每个源独立异常边界：路径解析或访问异常不中断后续源
             try {
-                # 先算出完整落点，失败信息才能给出具体目标而不是父目录
-                $target = Get-DistributionTargetPath -Source $source -Destination $destination
-                if ($isContainer) {
-                    $excludePatterns = if ($null -ne $item.PSObject.Properties['exclude']) { @($item.exclude) } else { $script:DefaultExcludePatterns }
-                    $mirror = Copy-DirectoryMirror -Source $source -Destination $destination -Exclude $excludePatterns
-                    Write-ToolkitMessage -Kind Success -Text "  ✓ $($mirror.Target)（复制 $($mirror.CopiedFiles) 个文件，替换 $($mirror.RemovedFiles) 个）"
-                    $successCount++
+                $source = Resolve-ToolkitPathValue -Path $source -Base $itemRoot
+
+                if (-not (Test-Path -LiteralPath $source)) {
+                    foreach ($destinationConfig in @($item.destinations)) {
+                        if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
+                        $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
+                        try {
+                            $target = Get-DistributionTargetPath -Source $source -Destination $destination
+                        }
+                        catch {
+                            $target = $destination
+                        }
+                        Write-ToolkitMessage -Kind Error -Text "  ✗ $target：源不存在：$source"
+                        $failCount++
+                    }
+                    continue
                 }
-                else {
-                    $target = Copy-DistributionFile -Source $source -Destination $destination
-                    Write-ToolkitMessage -Kind Success -Text "  ✓ $target"
-                    $successCount++
+
+                $isContainer = (Get-Item -LiteralPath $source -Force).PSIsContainer
+
+                foreach ($destinationConfig in @($item.destinations)) {
+                    if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
+
+                    $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
+                    $target = $destination
+                    try {
+                        # 先算出完整落点，失败信息才能给出具体目标而不是父目录
+                        $target = Get-DistributionTargetPath -Source $source -Destination $destination
+                        if ($isContainer) {
+                            $excludePatterns = if ($null -ne $item.PSObject.Properties['exclude']) { @($item.exclude) } else { $script:DefaultExcludePatterns }
+                            $mirror = Copy-DirectoryMirror -Source $source -Destination $destination -Exclude $excludePatterns
+                            Write-ToolkitMessage -Kind Success -Text "  ✓ $($mirror.Target)（复制 $($mirror.CopiedFiles) 个文件，替换 $($mirror.RemovedFiles) 个）"
+                            $successCount++
+                        }
+                        else {
+                            $target = Copy-DistributionFile -Source $source -Destination $destination
+                            Write-ToolkitMessage -Kind Success -Text "  ✓ $target"
+                            $successCount++
+                        }
+                    }
+                    catch {
+                        Write-ToolkitMessage -Kind Error -Text "  ✗ $target：$($_.Exception.Message)"
+                        $failCount++
+                    }
                 }
             }
             catch {
-                Write-ToolkitMessage -Kind Error -Text "  ✗ $target：$($_.Exception.Message)"
+                Write-ToolkitMessage -Kind Error -Text "  ✗ $source：$($_.Exception.Message)"
                 $failCount++
             }
         }
+    }
+    catch {
+        Write-ToolkitMessage -Kind Error -Text "  ✗「$name」：$($_.Exception.Message)"
+        $failCount++
     }
 }
 
