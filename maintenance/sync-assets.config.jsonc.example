@@ -17,13 +17,21 @@
   //   destinations —— 必填；目标父目录列表；文件落到 <destination>\<文件名>，
   //                   目录落到 <destination>\<源目录名>；相对路径按用户主目录解析
   //   name         —— 可选；终端显示的条目名，省略时显示 sources
-  //   exclude      —— 可选；目录镜像的排除模式，
+  //   exclude      —— 可选；仅 copy 模式的目录镜像排除模式，
   //                   默认 __pycache__、*.pyc、.git、.DS_Store
-  //   mode         —— 可选；copy（默认）
+  //   mode         —— 可选；copy（默认）或 link
+  //                   copy：文件按字节复制，目录按镜像同步
+  //                   link：目录创建 Junction，文件创建 HardLink；
+  //                         link 模式不能写 exclude（链接无法排除子项）
   //
   // 省略 mode 即 copy：文件按字节复制；目录按镜像同步——目标同名目录会先清空再复制，
   // 源里删掉的文件不会残留。目录镜像先复制到同级临时目录，成功后原子替换旧目标；
   // 失败时保留旧目标。
+  //
+  // mode: link 时目标与源共享同一份内容而不是副本：目录为 Junction（目录联接），
+  // 文件为 HardLink（硬链接，要求源与目标在同一 NTFS 卷）。目标父目录不存在时
+  // 自动创建；替换旧目标时先建临时链接、旧目标原子让位、新链接改名到位，任一步
+  // 失败会保留或回滚旧目标。创建链接失败（如跨卷、权限不足）直接报错，不会降级为复制。
   // ==========================================================================
 
   "distributions": [
@@ -64,6 +72,32 @@
         "%USERPROFILE%\\.orca\\bots\\dbdesign\\skills"
       ],
       "exclude": ["__pycache__", "*.pyc"]
+    },
+
+    {
+      // 目录 Junction：目标不是副本，而是指向源的目录链接，多个目标共享同一份内容。
+      //   link 模式不能写 exclude（链接无法排除子项），源里有什么目标就看到什么；
+      //   目标已有同名目录或链接时会被安全替换，替换失败时旧目标保持可用。
+      "name": "共享 Skills（Junction）",
+      "root": "%USERPROFILE%\\03-toolkit\\ai-assets\\skills",
+      "sources": ["db-schema-design"],
+      "destinations": [
+        "%USERPROFILE%\\.pi\\agent\\skills",
+        "%USERPROFILE%\\.codex\\skills"
+      ],
+      "mode": "link"
+    },
+
+    {
+      // 文件 HardLink：目标与源指向同一份文件数据，源修改会立即反映到目标。
+      //   仅支持同一 NTFS 卷；跨卷时直接报错，不会降级为复制。
+      "name": "共享 Agent 定义（HardLink）",
+      "root": "%USERPROFILE%\\03-toolkit\\ai-assets\\agents",
+      "sources": ["shared-agent.md"],
+      "destinations": [
+        "%USERPROFILE%\\.claude\\agents"
+      ],
+      "mode": "link"
     }
   ]
 }
