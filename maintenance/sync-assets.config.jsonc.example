@@ -1,0 +1,69 @@
+{
+  // ==========================================================================
+  // sync-assets.ps1 配置模板
+  // --------------------------------------------------------------------------
+  // 用法：复制本文件为同目录的 sync-assets.config.jsonc，再按本机需求修改。
+  //       sync-assets.config.jsonc 不入库，每台机器维护自己的分发清单。
+  //
+  // 脚本同时支持 sync-assets.config.jsonc 与 sync-assets.config.json，
+  // 两者都存在时优先 .jsonc。
+  //
+  // 格式为 JSONC：允许 // 注释和尾随逗号（PowerShell 7 原生支持）。
+  //
+  // 每个分发项自包含以下字段：
+  //   root         —— 必填；本项源的基准目录，相对路径按用户主目录解析，
+  //                   支持 %USERPROFILE% 等环境变量
+  //   sources      —— 必填；源列表（字符串数组），相对 root 解析，绝对路径直接使用
+  //   destinations —— 必填；目标父目录列表；文件落到 <destination>\<文件名>，
+  //                   目录落到 <destination>\<源目录名>；相对路径按用户主目录解析
+  //   name         —— 可选；终端显示的条目名，省略时显示 sources
+  //   exclude      —— 可选；目录镜像的排除模式，
+  //                   默认 __pycache__、*.pyc、.git、.DS_Store
+  //   mode         —— 可选；copy（默认）
+  //
+  // 省略 mode 即 copy：文件按字节复制；目录按镜像同步——目标同名目录会先清空再复制，
+  // 源里删掉的文件不会残留。目录镜像先复制到同级临时目录，成功后原子替换旧目标；
+  // 失败时保留旧目标。
+  // ==========================================================================
+
+  "distributions": [
+    {
+      // 单个文件复制：把 Agent 定义文件复制到多个目标目录。
+      //   文件落点为 <destination>\<文件名>，目标父目录不存在时自动创建。
+      "name": "全局 Subagent",
+      "root": "%USERPROFILE%\\03-toolkit\\ai-assets\\agents",
+      "sources": ["my-agent.md"],
+      "destinations": [
+        "%USERPROFILE%\\.claude\\agents",
+        "%USERPROFILE%\\.pi\\agent\\agents"
+      ]
+    },
+
+    {
+      // 多文件复制：同一个 root 下的多个文件共享 destinations，
+      // 每个文件分别落到 <destination>\<文件名>。
+      "name": "项目 Subagent",
+      "root": "%USERPROFILE%\\03-toolkit\\ai-assets\\agents",
+      "sources": [
+        "my-project-agent.md",
+        "my-project-reviewer.md"
+      ],
+      "destinations": [
+        "%USERPROFILE%\\projects\\my-project\\.claude\\agents"
+      ]
+    },
+
+    {
+      // 目录镜像：源目录复制为目标同名目录，目标中源里不存在的文件会被删除。
+      //   exclude 省略时默认排除 __pycache__、*.pyc、.git、.DS_Store；
+      //   显式填写后覆盖默认值（这里只排除 Python 产物）。
+      "name": "项目 Skills",
+      "root": "%USERPROFILE%\\03-toolkit\\ai-assets\\skills",
+      "sources": ["db-schema-design", "db-schema-review"],
+      "destinations": [
+        "%USERPROFILE%\\.orca\\bots\\dbdesign\\skills"
+      ],
+      "exclude": ["__pycache__", "*.pyc"]
+    }
+  ]
+}

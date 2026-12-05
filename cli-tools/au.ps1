@@ -11,9 +11,9 @@
 
     使用方式：
     - au                    全部执行（更新 + 分发）
-    - au -s local           只分发 Subagents 与本地 Skills（不联网）
+    - au -s local           只分发文件与目录、本地 Skills（不联网）
     - au -s online          只分发在线 Skills
-    - au -s all             分发全部（Subagents + 本地 Skills + 在线 Skills）
+    - au -s all             分发全部（文件与目录 + 本地 Skills + 在线 Skills）
     - au -u, au --update    只更新软件
     - au -h, au --help      显示帮助信息
 
@@ -35,7 +35,7 @@
 
 .EXAMPLE
     au -s local
-    只分发 Subagents 与本地 Skills（不启动代理，不联网）
+    只分发文件与目录、本地 Skills（不启动代理，不联网）
 
 .EXAMPLE
     au -s online
@@ -51,7 +51,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 2.6.1
+    Version: 2.6.2
 #>
 
 param(
@@ -82,7 +82,7 @@ Import-Module (Join-Path $toolkitRoot 'lib\Toolkit.psd1') -Force
 # 常量定义
 #region Script Constants
 $ScriptDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\maintenance"))
-$SyncAgentsScript = Join-Path $ScriptDir "sync-agents.ps1"
+$SyncAssetsScript = Join-Path $ScriptDir "sync-assets.ps1"
 $SyncSkillsScript = Join-Path $ScriptDir "sync-skills.ps1"
 $UpdateScript = Join-Path $ScriptDir "update-all.ps1"
 
@@ -243,13 +243,13 @@ if ($Mode -ne "local") {
 try {
     # 2. 按模式组装要执行的阶段
     $steps = if ($Update) {
-        @{ Update = $true; Agents = $false; Local = $false; Online = $false }
+        @{ Update = $true; Assets = $false; Local = $false; Online = $false }
     } else {
         switch ($Mode) {
-            "local" { @{ Update = $false; Agents = $true; Local = $true; Online = $false } }
-            "online" { @{ Update = $false; Agents = $false; Local = $false; Online = $true } }
-            "all" { @{ Update = $false; Agents = $true; Local = $true; Online = $true } }
-            default { @{ Update = $true; Agents = $true; Local = $true; Online = $true } }
+            "local" { @{ Update = $false; Assets = $true; Local = $true; Online = $false } }
+            "online" { @{ Update = $false; Assets = $false; Local = $false; Online = $true } }
+            "all" { @{ Update = $false; Assets = $true; Local = $true; Online = $true } }
+            default { @{ Update = $true; Assets = $true; Local = $true; Online = $true } }
         }
     }
 
@@ -274,8 +274,8 @@ try {
         $results["更新软件"] = Invoke-PsScript -ScriptPath $UpdateScript -Description "更新软件"
         Write-Host ""
     }
-    if ($steps.Agents) {
-        $results["分发 Subagents"] = Invoke-PsScript -ScriptPath $SyncAgentsScript -Description "分发 Subagents"
+    if ($steps.Assets) {
+        $results["分发文件与目录"] = Invoke-PsScript -ScriptPath $SyncAssetsScript -Description "分发文件与目录"
         Write-Host ""
     }
     if ($steps.Local) {
