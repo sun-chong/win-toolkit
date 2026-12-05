@@ -506,7 +506,7 @@ function New-DistributionLink {
           1. 在目标同级创建指向源的临时链接
           2. 旧目标原子改名到同级 retiring 路径（链接只移动本体）
           3. 临时链接原子改名到最终目标名
-          4. 成功后删除 retiring 路径
+          4. 成功后删除 retiring 路径；删除失败时报错并显示保留路径
         任一步失败时清理临时链接；旧目标已让位且新目标未建立时改名回原位。
         创建链接失败直接抛错，不降级为复制。
         目标为 Junction/符号链接时只删除链接本体，不触碰其指向的内容。
@@ -623,7 +623,8 @@ function New-DistributionLink {
             # 旧目标可能是普通目录/文件或链接；链接只删除本体
             Remove-DistributionLinkEntry -Path $retired
         } catch {
-            Write-Verbose "删除旧目标失败：$($_.Exception.Message)；旧目标仍在 $retired"
+            # 新链接已建立，不回收；但清理失败必须暴露，避免用户误以为旧数据已删除
+            throw "删除旧目标失败：$($_.Exception.Message)；旧目标保留在 $retired"
         }
     }
 
