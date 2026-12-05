@@ -18,8 +18,9 @@
         mode         —— 可选；copy（默认）或 link
 
     目录镜像与链接替换都先在同级准备临时项，旧目标原子改名让位，新项改名到位后
-    再删除旧目标；任一步失败时保留或回滚旧目标。目标同名项是 Junction/符号链接时
-    只删除链接本身，不删除链接指向的内容。
+    再删除旧目标。新链接建立前任一步失败时保留或回滚旧目标；新链接建立后若删除
+    旧目标失败，会报错并显示旧目标的保留路径。
+    目标同名项是 Junction/符号链接时只删除链接本身，不删除链接指向的内容。
     链接无法排除子项，mode: link 下不能写 exclude；创建失败（如跨卷、权限不足）
     直接报错并计入失败项，不会降级为复制。
     文件复制采用字节级读写，避免直接复制 DLP 密文。
@@ -507,7 +508,8 @@ function New-DistributionLink {
           2. 旧目标原子改名到同级 retiring 路径（链接只移动本体）
           3. 临时链接原子改名到最终目标名
           4. 成功后删除 retiring 路径；删除失败时报错并显示保留路径
-        任一步失败时清理临时链接；旧目标已让位且新目标未建立时改名回原位。
+        新链接建立前失败时清理临时链接；旧目标已让位且新目标未建立时改名回原位。
+        新链接建立后删除旧目标失败会报错并显示保留路径，不回滚已建好的链接。
         创建链接失败直接抛错，不降级为复制。
         目标为 Junction/符号链接时只删除链接本体，不触碰其指向的内容。
     .PARAMETER Source
@@ -587,6 +589,7 @@ function New-DistributionLink {
             # 临时链接已改名为最终目标，后续清理不应再把它当作临时项
             $tempLink = $null
         } catch {
+            $moveError = $_
             if ($null -ne $retired -and
                 $null -ne (Get-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue) -and
                 $null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
@@ -599,20 +602,22 @@ function New-DistributionLink {
                     }
                     $retired = $null
                 } catch {
-                    # 恢复失败时旧目标仍在 retiring 路径，保留原始异常继续抛出
-                    Write-Verbose "恢复旧目标失败：$($_.Exception.Message)；旧目标仍在 $retired"
+                    # 恢复失败时旧目标仍在 retiring 路径；把原因与路径附加到对外错误
+                    throw "新链接建立失败：$($moveError.Exception.Message)；旧目标恢复失败：$($_.Exception.Message)，旧目标保留在 $retired"
                 }
             }
             throw
         }
     }
     catch {
+        $linkError = $_
         if ($null -ne $tempLink -and
             $null -ne (Get-Item -LiteralPath $tempLink -Force -ErrorAction SilentlyContinue)) {
             try {
                 Remove-DistributionLinkEntry -Path $tempLink
             } catch {
-                Write-Verbose "清理临时链接失败：$($_.Exception.Message)"
+                # 清理失败会留下临时项；附加到对外错误，避免静默残留
+                throw "$($linkError.Exception.Message)；临时链接清理失败：$($_.Exception.Message)，残留 $tempLink"
             }
         }
         throw
