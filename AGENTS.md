@@ -13,7 +13,7 @@
 | 目录 | 职责 |
 | --- | --- |
 | `cli-tools/` | 可执行入口，一个 `.ps1` 一个工具；需要分类时建子目录，`util` 显示为 `分类/工具名` |
-| `maintenance/` | 批量维护：`update-all`（按配置升级）、`sync-agents`（分发 Subagent 定义）、`sync-skills`（分发 Skills）；配置同目录，不进 `util` 清单；`au` 串联这三者 |
+| `maintenance/` | 批量维护：`update-all`（按配置升级）、`sync-assets`（分发文件与目录：复制或链接）、`sync-skills`（分发 Skills）；配置同目录，不进 `util` 清单；`au` 串联这三者 |
 | `system-init/` | 新机初始化：`win-init.cmd` → `win-init.ps1`（兼容 5.1、提权、自举 pwsh）→ `win-init.main.ps1`（主流程）；`win-init.local.ps1` 为不入库的本机自定义步骤 |
 | `lib/` | Toolkit 公共库；领域文件与职责见 `lib/README.md`；`bin/` 是独立进程入口 |
 | `config/` | 跨脚本机器配置 `toolkit.config.jsonc`（不入库，模板为 `.example`） |

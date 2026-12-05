@@ -46,9 +46,6 @@
   // ==========================================================================
   // 外部工具目录
   // --------------------------------------------------------------------------
-  // sync-agents：Subagent 定义文件所在目录（也可在脚本配置 subagentsRoot 中覆盖）
-  "SubagentsRoot": "%USERPROFILE%\\path\\to\\subagents",
-
   // ppt：ppt-master 仓库目录
   "PptMasterRoot": "%USERPROFILE%\\path\\to\\ppt-master",
 
