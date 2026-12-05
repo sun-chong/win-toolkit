@@ -21,6 +21,13 @@
     再删除旧目标。新链接建立前任一步失败时保留或回滚旧目标；新链接建立后若删除
     旧目标失败，会报错并显示旧目标的保留路径。
     目标同名项是 Junction/符号链接时只删除链接本身，不删除链接指向的内容。
+    安全校验会解析源与目标路径中的 Junction/符号链接（含相对链接目标，循环链接按
+    深度上限报错），拒绝真实路径相同或互为祖先；link 模式下目标叶名已是指向源的
+    链接时按幂等替换处理。
+    copy 模式不支持源目录内的 Junction/符号链接，检测到会明确报错并建议改用
+    mode: link 或从源中移除链接，不会静默生成空目录。
+    覆盖或删除只读目标前会清除 ReadOnly 属性；HardLink 与源共享文件属性，
+    清除只读会同时影响源（Windows 语义）。
     链接无法排除子项，mode: link 下不能写 exclude；创建失败（如跨卷、权限不足）
     直接报错并计入失败项，不会降级为复制。
     文件复制采用字节级读写，避免直接复制 DLP 密文。
@@ -46,7 +53,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 3.1.0
+    Version: 3.1.1
 #>
 
 param(
@@ -201,6 +208,100 @@ function Test-AssetsConfig {
     return $errors
 }
 
+function Get-NormalizedDistributionPath {
+    <#
+    .SYNOPSIS
+        返回用于比较的规范化完整路径
+    .DESCRIPTION
+        去掉末尾分隔符；盘符根与 UNC 根保留原样，避免比较时丢失根信息。
+    .PARAMETER Path
+        待规范化的路径
+    .NOTES
+        Author: SunChong
+        Version: 1.0.0
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($full -eq [System.IO.Path]::GetPathRoot($full)) { return $full }
+    return $full.TrimEnd('\', '/')
+}
+
+function Resolve-DistributionRealPath {
+    <#
+    .SYNOPSIS
+        逐段解析路径中的 Junction/符号链接，返回真实路径
+    .DESCRIPTION
+        对路径中每一段已存在的组件，若是 Junction/符号链接则递归解析其目标，
+        相对链接目标按链接所在目录解析；不存在的尾部原样拼接。
+        递归深度超过 40 层时视为循环链接并报错。
+    .PARAMETER Path
+        要解析的路径
+    .PARAMETER Depth
+        当前递归深度，通常由函数内部传递
+    .NOTES
+        Author: SunChong
+        Version: 1.0.0
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$Depth = 0
+    )
+
+    if ($Depth -gt 40) {
+        throw "解析路径时链接层级过深（可能存在循环链接）：$Path"
+    }
+
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $segments = @($full.Substring($root.Length) -split '[\\/]' | Where-Object { $_ -ne '' })
+    $current = $root
+
+    for ($i = 0; $i -lt $segments.Count; $i++) {
+        $candidate = Join-Path $current $segments[$i]
+        $item = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+
+        if ($null -ne $item -and $item.LinkType -in @('Junction', 'SymbolicLink')) {
+            $linkTarget = $null
+            try {
+                $resolved = $item.ResolveLinkTarget($false)
+                if ($null -ne $resolved) { $linkTarget = $resolved.FullName }
+            } catch {
+                $linkTarget = $null
+            }
+            if ([string]::IsNullOrWhiteSpace($linkTarget)) { $linkTarget = [string]$item.LinkTarget }
+            if ([string]::IsNullOrWhiteSpace($linkTarget)) {
+                throw "无法解析链接目标：$candidate"
+            }
+            if (-not [System.IO.Path]::IsPathRooted($linkTarget)) {
+                $linkTarget = Join-Path (Split-Path -Parent $candidate) $linkTarget
+            }
+
+            $resolvedTarget = Resolve-DistributionRealPath -Path $linkTarget -Depth ($Depth + 1)
+            if ($i + 1 -ge $segments.Count) { return $resolvedTarget }
+
+            $combined = $resolvedTarget
+            foreach ($segment in @($segments[($i + 1)..($segments.Count - 1)])) {
+                $combined = Join-Path $combined $segment
+            }
+            return Resolve-DistributionRealPath -Path $combined -Depth ($Depth + 1)
+        }
+
+        $current = $candidate
+        if ($null -eq $item) {
+            # 该段不存在时其后代也不可能存在，余下路径原样拼接
+            if ($i + 1 -lt $segments.Count) {
+                foreach ($segment in @($segments[($i + 1)..($segments.Count - 1)])) {
+                    $current = Join-Path $current $segment
+                }
+            }
+            break
+        }
+    }
+
+    return Get-NormalizedDistributionPath -Path $current
+}
+
 function Get-DistributionTargetPath {
     <#
     .SYNOPSIS
@@ -232,24 +333,32 @@ function Assert-SafeDistributionTarget {
     .SYNOPSIS
         校验源与目标不冲突
     .DESCRIPTION
-        拒绝源与目标相同、互为祖先，避免递归复制与自我删除。
+        先按文本路径拒绝源与目标相同、互为祖先；再把源与目标父目录逐段解析为
+        真实路径（展开 Junction/符号链接），拒绝解析后的重叠。
+        目标叶名可能是即将被替换的链接，因此先只解析目标父目录再拼回叶名；
+        完整解析目标后若发现叶名链接指向源本身，仅在 link 模式
+        （-AllowTargetLinkToSource）下放行，因为后续替换只移动链接本体而不写穿。
     .PARAMETER Source
         源路径
     .PARAMETER Target
         落点路径
+    .PARAMETER AllowTargetLinkToSource
+        link 模式使用：允许目标叶名本身是指向源的链接（幂等替换）
     .NOTES
         Author: SunChong
-        Version: 1.0.0
+        Version: 2.0.0
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Source,
-        [Parameter(Mandatory = $true)][string]$Target
+        [Parameter(Mandatory = $true)][string]$Target,
+        [switch]$AllowTargetLinkToSource
     )
 
-    $sourceFull = [System.IO.Path]::GetFullPath($Source).TrimEnd('\', '/')
-    $targetFull = [System.IO.Path]::GetFullPath($Target).TrimEnd('\', '/')
+    $sourceFull = Get-NormalizedDistributionPath -Path $Source
+    $targetFull = Get-NormalizedDistributionPath -Path $Target
     $separator = [System.IO.Path]::DirectorySeparatorChar
 
+    # 文本路径检查：捕获源路径本身就是最终链接等明显冲突
     if ($sourceFull -eq $targetFull) {
         throw "源与目标相同：$sourceFull"
     }
@@ -259,6 +368,56 @@ function Assert-SafeDistributionTarget {
     if ($sourceFull.StartsWith($targetFull + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "源位于目标目录内：$sourceFull"
     }
+
+    $sourceReal = Resolve-DistributionRealPath -Path $Source
+    if ([System.IO.Path]::GetPathRoot($sourceReal) -eq $sourceReal) {
+        throw "源不能是盘符根：$sourceReal"
+    }
+
+    $targetParent = Split-Path -Parent $targetFull
+    $targetLeaf = Split-Path -Leaf $targetFull
+    if ([string]::IsNullOrWhiteSpace($targetParent) -or [string]::IsNullOrWhiteSpace($targetLeaf)) {
+        throw "无法解析目标路径：$Target"
+    }
+    $targetParentReal = Resolve-DistributionRealPath -Path $targetParent
+    $targetContainerReal = Get-NormalizedDistributionPath -Path (Join-Path $targetParentReal $targetLeaf)
+
+    # 目标父目录经链接解析后与源重叠：拒绝，避免 copy 改名删除源、link 移走源
+    if ($targetContainerReal -eq $sourceReal) {
+        throw "源与目标相同（解析链接后）：$sourceReal"
+    }
+    if ($targetContainerReal.StartsWith($sourceReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "目标位于源目录内（解析链接后）：$targetContainerReal"
+    }
+    if ($sourceReal.StartsWith($targetContainerReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "源位于目标目录内（解析链接后）：$sourceReal"
+    }
+
+    # 完整解析目标（含叶名）。若叶名是指向源的链接，link 模式的替换流程只移动
+    # 链接本体，不写穿，因此允许；copy 模式仍拒绝，与安全审查要求一致。
+    $targetReal = Resolve-DistributionRealPath -Path $targetFull
+    if ($targetReal -eq $targetContainerReal) { return $false }
+
+    $existingTarget = Get-Item -LiteralPath $targetFull -Force -ErrorAction SilentlyContinue
+    $targetIsLink = $null -ne $existingTarget -and $existingTarget.LinkType -in @('Junction', 'SymbolicLink')
+
+    $overlapMessage = $null
+    if ($targetReal -eq $sourceReal) {
+        $overlapMessage = "目标链接指向源本身：$targetReal"
+    } elseif ($targetReal.StartsWith($sourceReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $overlapMessage = "目标链接指向源目录内的位置：$targetReal"
+    } elseif ($sourceReal.StartsWith($targetReal + $separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $overlapMessage = "目标链接指向源目录的祖先：$targetReal"
+    }
+
+    if ($null -ne $overlapMessage) {
+        if ($AllowTargetLinkToSource -and $targetIsLink -and $targetReal -eq $sourceReal) {
+            return $true
+        }
+        throw $overlapMessage
+    }
+
+    return $false
 }
 
 function Test-ExcludedRelativePath {
@@ -267,7 +426,8 @@ function Test-ExcludedRelativePath {
         判断相对路径是否命中排除规则
     .DESCRIPTION
         模式含分隔符时按相对路径通配匹配；不含分隔符时按路径的每一段名字匹配。
-        命中任意一段即排除，因此排除目录会连带排除其子项。
+        含分隔符的模式同时匹配自身与全部后代（如 cache/tmp 会排除 cache/tmp/f.txt），
+        与“排除目录会连带排除其子项”的语义一致。
     .PARAMETER RelativePath
         相对源根的文件或目录路径，分隔符统一为 /
     .PARAMETER Name
@@ -276,7 +436,7 @@ function Test-ExcludedRelativePath {
         排除模式列表
     .NOTES
         Author: SunChong
-        Version: 1.0.0
+        Version: 1.1.0
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RelativePath,
@@ -293,7 +453,8 @@ function Test-ExcludedRelativePath {
         if ([string]::IsNullOrWhiteSpace($pattern)) { continue }
 
         if ($pattern.Contains('/') -or $pattern.Contains('\')) {
-            if ($normalized -like $pattern.Replace('\', '/')) { return $true }
+            $normalizedPattern = $pattern.Replace('\', '/')
+            if ($normalized -like $normalizedPattern -or $normalized -like "$normalizedPattern/*") { return $true }
         } elseif ($Name -like $pattern -or @($segments | Where-Object { $_ -like $pattern }).Count -gt 0) {
             return $true
         }
@@ -310,6 +471,9 @@ function Copy-DirectoryMirror {
         先复制到同级临时目录，成功后替换旧目标；失败时清理临时目录并保留旧目标。
         文件按字节读写复制，避免直接复制 DLP 密文。
         目标为 Junction/SymbolicLink 时只删除链接本身，不删除链接指向的内容。
+        源目录内的 Junction/SymbolicLink 无法按内容复制，检测到即报错，
+        避免静默生成空目录；需要分发链接时请改用 mode: link。
+        替换后删除旧目标失败会报错并显示旧目标的保留路径，不再静默成功。
     .PARAMETER Source
         源目录
     .PARAMETER Destination
@@ -320,7 +484,7 @@ function Copy-DirectoryMirror {
         Copy-DirectoryMirror -Source "$env:USERPROFILE\assets\skill" -Destination "$env:USERPROFILE\.orca\bots\demo\skills"
     .NOTES
         Author: SunChong
-        Version: 2.0.0
+        Version: 2.1.0
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -330,18 +494,17 @@ function Copy-DirectoryMirror {
 
     $leaf = Split-Path -Leaf $Source
     $target = Get-DistributionTargetPath -Source $Source -Destination $Destination
-    Assert-SafeDistributionTarget -Source $Source -Target $target
+    $null = Assert-SafeDistributionTarget -Source $Source -Target $target
 
     if (-not (Test-Path -LiteralPath $Destination)) {
         New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     }
 
-    $targetIsLink = $false
     $removedFiles = 0
     $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
     if ($null -ne $existing) {
         if ($existing.LinkType -in @('Junction', 'SymbolicLink')) {
-            $targetIsLink = $true
+            # 旧目标是链接时，替换流程只移动并删除链接本体
         } elseif ($existing.PSIsContainer) {
             $removedFiles = @(Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue).Count
         } else {
@@ -359,6 +522,12 @@ function Copy-DirectoryMirror {
         foreach ($entry in @(Get-ChildItem -LiteralPath $sourceFull -Recurse -Force)) {
             $relative = $entry.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
             if (Test-ExcludedRelativePath -RelativePath $relative -Name $entry.Name -Patterns $Exclude) { continue }
+
+            # Get-ChildItem -Recurse 不跟随重解析点，链接目录的 PSIsContainer 仍为真；
+            # 继续复制只会得到空目录，因此明确拒绝并建议改用 link 模式
+            if ($entry.LinkType -in @('Junction', 'SymbolicLink')) {
+                throw "源目录包含链接，copy 模式不支持：$($entry.FullName)；请改用 mode: link，或从源中移除该链接"
+            }
 
             $tempPath = Join-Path $tempDir $relative
             if ($entry.PSIsContainer) {
@@ -384,23 +553,28 @@ function Copy-DirectoryMirror {
         try {
             [System.IO.Directory]::Move($tempDir, $target)
         } catch {
-            if ($null -ne $retired -and (Test-Path -LiteralPath $retired) -and -not (Test-Path -LiteralPath $target)) {
-                try { [System.IO.Directory]::Move($retired, $target) } catch {
-                    # 恢复失败时旧目标仍在 retired 路径，保留原始异常继续抛出
-                    Write-Verbose "恢复旧目标失败：$($_.Exception.Message)"
+            $moveError = $_
+            if ($null -ne $retired -and
+                $null -ne (Get-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue) -and
+                $null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
+                try {
+                    [System.IO.Directory]::Move($retired, $target)
+                    $retired = $null
+                } catch {
+                    # 恢复失败时旧目标仍在 retired 路径；把原因与路径附加到对外错误
+                    throw "新目录建立失败：$($moveError.Exception.Message)；旧目标恢复失败：$($_.Exception.Message)，旧目标保留在 $retired"
                 }
             }
             throw
         }
 
         if ($null -ne $retired) {
-            if ($targetIsLink) {
-                # 旧目标是链接时只删除链接本体，保留其指向的真实目录
-                try { [System.IO.Directory]::Delete($retired, $false) } catch {
-                    Write-Verbose "删除旧链接失败：$($_.Exception.Message)"
-                }
-            } else {
-                Remove-Item -LiteralPath $retired -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                # 旧目标可能是普通目录、文件或链接；链接只删除本体
+                Remove-DistributionLinkEntry -Path $retired
+            } catch {
+                # 新目标已建立，不回收；但清理失败必须暴露，避免用户误以为旧数据已删除
+                throw "删除旧目标失败：$($_.Exception.Message)；旧目标保留在 $retired"
             }
         }
     }
@@ -424,6 +598,8 @@ function Copy-DistributionFile {
         按字节复制单个文件到目标父目录
     .DESCRIPTION
         目标父目录不存在时创建；目标为链接时只删除链接本体，避免写穿。
+        覆盖前清除只读属性；HardLink 与源共享文件属性，清除只读会同时影响源
+        （Windows 语义）。
         使用 ReadAllBytes / WriteAllBytes，不直接 Copy-Item 可能加密的文件。
     .PARAMETER Source
         源文件
@@ -431,7 +607,7 @@ function Copy-DistributionFile {
         目标父目录
     .NOTES
         Author: SunChong
-        Version: 1.0.0
+        Version: 1.1.0
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -439,7 +615,7 @@ function Copy-DistributionFile {
     )
 
     $target = Get-DistributionTargetPath -Source $Source -Destination $Destination
-    Assert-SafeDistributionTarget -Source $Source -Target $target
+    $null = Assert-SafeDistributionTarget -Source $Source -Target $target
 
     if (-not (Test-Path -LiteralPath $Destination)) {
         New-Item -ItemType Directory -Path $Destination -Force | Out-Null
@@ -448,8 +624,13 @@ function Copy-DistributionFile {
     $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
     if ($null -ne $existing) {
         if ($existing.LinkType) {
-            # 目标是链接时只删除链接本体，不跟随到链接指向的数据；
-            # 目录链接必须用 Directory.Delete，File.Delete 会被拒绝
+            # 目标是链接或 HardLink 时只删除该目录项，不跟随到其指向的数据；
+            # 目录链接必须用 Directory.Delete，File.Delete 会被拒绝。
+            # HardLink 与源共享文件属性，清除只读会同时影响源（Windows 语义）。
+            if ($existing.LinkType -eq 'HardLink' -and
+                ($existing.Attributes -band [System.IO.FileAttributes]::ReadOnly)) {
+                $existing.Attributes = $existing.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+            }
             if ($existing.PSIsContainer) {
                 [System.IO.Directory]::Delete($target, $false)
             } else {
@@ -457,6 +638,9 @@ function Copy-DistributionFile {
             }
         } elseif ($existing.PSIsContainer) {
             throw "目标已存在且不是文件：$target"
+        } elseif ($existing.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+            # WriteAllBytes 无法覆盖只读文件，写入前清除 ReadOnly
+            $existing.Attributes = $existing.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
         }
     }
 
@@ -472,15 +656,17 @@ function Remove-DistributionLinkEntry {
         供链接替换流程清理临时链接与旧目标：Junction/符号链接用 .NET API
         删除重解析点本身，不触碰其指向的内容；普通目录递归删除；
         普通文件与 HardLink 删除目录项，不影响其他硬链接指向的数据。
+        普通文件与 HardLink 删除前清除 ReadOnly；HardLink 与源共享文件属性，
+        清除只读会同时影响源（Windows 语义）。
     .PARAMETER Path
         要删除的路径
     .NOTES
         Author: SunChong
-        Version: 1.0.0
+        Version: 1.1.0
     #>
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    # 用 Get-Item 而非 Test-Path：悬空 Junction 的 Test-Path 为 false
+    # 用 Get-Item 而非 Test-Path：悬空 Junction 的 Test-Path 可能为 false
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if ($null -eq $item) { return }
 
@@ -491,8 +677,13 @@ function Remove-DistributionLinkEntry {
             [System.IO.File]::Delete($Path)
         }
     } elseif ($item.PSIsContainer) {
+        # Remove-Item -Force 会处理目录内文件的只读属性
         Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
     } else {
+        # File.Delete 无法删除只读文件/HardLink；HardLink 的只读属性与源共享
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+            $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
         [System.IO.File]::Delete($Path)
     }
 }
@@ -512,6 +703,7 @@ function New-DistributionLink {
         新链接建立后删除旧目标失败会报错并显示保留路径，不回滚已建好的链接。
         创建链接失败直接抛错，不降级为复制。
         目标为 Junction/符号链接时只删除链接本体，不触碰其指向的内容。
+        目标叶名已是指向源的链接时按幂等替换处理，不会因真实路径重叠被误拒。
     .PARAMETER Source
         源文件或目录
     .PARAMETER Destination
@@ -522,7 +714,7 @@ function New-DistributionLink {
         New-DistributionLink -Source "$env:USERPROFILE\assets\skill" -Destination "$env:USERPROFILE\.claude\skills"
     .NOTES
         Author: SunChong
-        Version: 1.0.0
+        Version: 1.1.0
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -530,7 +722,7 @@ function New-DistributionLink {
     )
 
     $target = Get-DistributionTargetPath -Source $Source -Destination $Destination
-    Assert-SafeDistributionTarget -Source $Source -Target $target
+    $null = Assert-SafeDistributionTarget -Source $Source -Target $target -AllowTargetLinkToSource
 
     $sourceFull = [System.IO.Path]::GetFullPath($Source)
     $leaf = Split-Path -Leaf $sourceFull
