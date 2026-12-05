@@ -3,8 +3,9 @@
     按配置分发文件与目录
 
 .DESCRIPTION
-    读取 sync-assets.config.jsonc，把每个分发项的源复制到列出的目标目录。
-    文件复制到 <destination>\<文件名>；目录按镜像方式同步（目标同名目录先清空再复制）。
+    读取 sync-assets.config.jsonc，按每个分发项的 mode 复制或链接到列出的目标目录。
+    copy 模式：文件复制到 <destination>\<文件名>；目录按镜像方式同步（目标同名目录先清空再复制）。
+    link 模式：目录创建 Junction，文件创建 HardLink，目标与源共享同一份内容。
 
     配置由每台机器自己维护，每个分发项自包含：
       distributions —— 分发清单，每项支持：
@@ -12,11 +13,15 @@
         root         —— 必填；本项源的基准目录，相对路径按用户主目录解析
         sources      —— 必填；源列表（字符串数组），相对 root 解析，绝对路径直接使用
         destinations —— 必填；目标父目录列表
-        exclude      —— 可选；目录镜像的排除模式；默认 __pycache__、*.pyc、.git、.DS_Store
-        mode         —— 可选；copy（默认）或 link（链接模式由后续版本提供）
+        exclude      —— 可选；仅 copy 模式的目录镜像排除模式；
+                        默认 __pycache__、*.pyc、.git、.DS_Store
+        mode         —— 可选；copy（默认）或 link
 
-    目录镜像先复制到同级临时目录，成功后原子替换旧目标；失败时保留旧目标。
-    目标同名项是 Junction/符号链接时只删除链接本身，不删除链接指向的内容。
+    目录镜像与链接替换都先在同级准备临时项，旧目标原子改名让位，新项改名到位后
+    再删除旧目标；任一步失败时保留或回滚旧目标。目标同名项是 Junction/符号链接时
+    只删除链接本身，不删除链接指向的内容。
+    链接无法排除子项，mode: link 下不能写 exclude；创建失败（如跨卷、权限不足）
+    直接报错并计入失败项，不会降级为复制。
     文件复制采用字节级读写，避免直接复制 DLP 密文。
 
     脚本同时支持 .jsonc 与 .json 配置，优先使用 .jsonc；真实配置不入库，
@@ -40,7 +45,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 3.0.0
+    Version: 3.1.0
 #>
 
 param(
@@ -458,6 +463,176 @@ function Copy-DistributionFile {
     return $target
 }
 
+function Remove-DistributionLinkEntry {
+    <#
+    .SYNOPSIS
+        删除链接、普通文件或目录；链接只删除本体
+    .DESCRIPTION
+        供链接替换流程清理临时链接与旧目标：Junction/符号链接用 .NET API
+        删除重解析点本身，不触碰其指向的内容；普通目录递归删除；
+        普通文件与 HardLink 删除目录项，不影响其他硬链接指向的数据。
+    .PARAMETER Path
+        要删除的路径
+    .NOTES
+        Author: SunChong
+        Version: 1.0.0
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # 用 Get-Item 而非 Test-Path：悬空 Junction 的 Test-Path 为 false
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+
+    if ($item.LinkType -in @('Junction', 'SymbolicLink')) {
+        if ($item.PSIsContainer) {
+            [System.IO.Directory]::Delete($Path, $false)
+        } else {
+            [System.IO.File]::Delete($Path)
+        }
+    } elseif ($item.PSIsContainer) {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+    } else {
+        [System.IO.File]::Delete($Path)
+    }
+}
+
+function New-DistributionLink {
+    <#
+    .SYNOPSIS
+        以 Junction/HardLink 把源链接到目标父目录下的同名项
+    .DESCRIPTION
+        目录源创建 Junction，文件源创建 HardLink；目标父目录不存在时创建。
+        交换流程保证失败可回滚：
+          1. 在目标同级创建指向源的临时链接
+          2. 旧目标原子改名到同级 retiring 路径（链接只移动本体）
+          3. 临时链接原子改名到最终目标名
+          4. 成功后删除 retiring 路径
+        任一步失败时清理临时链接；旧目标已让位且新目标未建立时改名回原位。
+        创建链接失败直接抛错，不降级为复制。
+        目标为 Junction/符号链接时只删除链接本体，不触碰其指向的内容。
+    .PARAMETER Source
+        源文件或目录
+    .PARAMETER Destination
+        目标父目录
+    .OUTPUTS
+        PSCustomObject：Target（最终落点）、LinkType（Junction 或 HardLink）
+    .EXAMPLE
+        New-DistributionLink -Source "$env:USERPROFILE\assets\skill" -Destination "$env:USERPROFILE\.claude\skills"
+    .NOTES
+        Author: SunChong
+        Version: 1.0.0
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    $target = Get-DistributionTargetPath -Source $Source -Destination $Destination
+    Assert-SafeDistributionTarget -Source $Source -Target $target
+
+    $sourceFull = [System.IO.Path]::GetFullPath($Source)
+    $leaf = Split-Path -Leaf $sourceFull
+    $isContainer = (Get-Item -LiteralPath $sourceFull -Force).PSIsContainer
+    $linkType = if ($isContainer) { 'Junction' } else { 'HardLink' }
+
+    if (-not (Test-Path -LiteralPath $Destination)) {
+        New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    }
+
+    # 用 Get-Item 而非 Test-Path：悬空 Junction 的 Test-Path 为 false
+    $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+    $existingIsContainer = $null -ne $existing -and $existing.PSIsContainer
+    $existingIsLink = $null -ne $existing -and $existing.LinkType -in @('Junction', 'SymbolicLink')
+    if ($null -ne $existing) {
+        if ($isContainer) {
+            if (-not $existingIsLink -and -not $existingIsContainer) {
+                throw "目标已存在且不是目录：$target"
+            }
+        } elseif (-not $existingIsLink -and $existingIsContainer) {
+            throw "目标已存在且不是文件：$target"
+        }
+    }
+
+    $token = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $tempLink = Join-Path $Destination (".$leaf.sync-tmp-$token")
+    $retired = $null
+
+    try {
+        try {
+            if ($isContainer) {
+                New-Item -ItemType Junction -Path $tempLink -Target $sourceFull -ErrorAction Stop | Out-Null
+            } else {
+                New-Item -ItemType HardLink -Path $tempLink -Target $sourceFull -ErrorAction Stop | Out-Null
+            }
+        } catch {
+            throw "创建 $linkType 链接失败：$($_.Exception.Message)"
+        }
+
+        if ($null -ne $existing) {
+            # 旧目标整体原子改名让位：链接只移动链接本体，不触碰真实内容
+            $retired = Join-Path $Destination (".$leaf.sync-old-$token")
+            if ($existingIsContainer) {
+                [System.IO.Directory]::Move($target, $retired)
+            } else {
+                [System.IO.File]::Move($target, $retired)
+            }
+        }
+
+        try {
+            if ($isContainer) {
+                [System.IO.Directory]::Move($tempLink, $target)
+            } else {
+                [System.IO.File]::Move($tempLink, $target)
+            }
+            # 临时链接已改名为最终目标，后续清理不应再把它当作临时项
+            $tempLink = $null
+        } catch {
+            if ($null -ne $retired -and
+                $null -ne (Get-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue) -and
+                $null -eq (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) {
+                try {
+                    # 新目标未建立：旧目标改名回原位，保证仍可用
+                    if ($existingIsContainer) {
+                        [System.IO.Directory]::Move($retired, $target)
+                    } else {
+                        [System.IO.File]::Move($retired, $target)
+                    }
+                    $retired = $null
+                } catch {
+                    # 恢复失败时旧目标仍在 retiring 路径，保留原始异常继续抛出
+                    Write-Verbose "恢复旧目标失败：$($_.Exception.Message)；旧目标仍在 $retired"
+                }
+            }
+            throw
+        }
+    }
+    catch {
+        if ($null -ne $tempLink -and
+            $null -ne (Get-Item -LiteralPath $tempLink -Force -ErrorAction SilentlyContinue)) {
+            try {
+                Remove-DistributionLinkEntry -Path $tempLink
+            } catch {
+                Write-Verbose "清理临时链接失败：$($_.Exception.Message)"
+            }
+        }
+        throw
+    }
+
+    if ($null -ne $retired) {
+        try {
+            # 旧目标可能是普通目录/文件或链接；链接只删除本体
+            Remove-DistributionLinkEntry -Path $retired
+        } catch {
+            Write-Verbose "删除旧目标失败：$($_.Exception.Message)；旧目标仍在 $retired"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Target   = $target
+        LinkType = $linkType
+    }
+}
+
 # ==========================================================================
 # 主流程
 # ==========================================================================
@@ -520,17 +695,7 @@ foreach ($item in @($config.distributions)) {
 
         $itemRoot = Resolve-ToolkitPathValue -Path ([string]$item.root) -Base $userHome
 
-        # 链接模式由后续变更实现；本版本显式报错，避免被静默当作复制
         $itemMode = if ($null -ne $item.PSObject.Properties['mode']) { [string]$item.mode } else { 'copy' }
-        if ($itemMode -eq 'link') {
-            foreach ($destinationConfig in @($item.destinations)) {
-                if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
-                $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
-                Write-ToolkitMessage -Kind Error -Text "  ✗ $destination：mode: link 尚未实现（由后续变更提供）"
-                $failCount++
-            }
-            continue
-        }
 
         foreach ($sourceValue in @($item.sources)) {
             $source = [string]$sourceValue
@@ -564,7 +729,12 @@ foreach ($item in @($config.distributions)) {
                     try {
                         # 先算出完整落点，失败信息才能给出具体目标而不是父目录
                         $target = Get-DistributionTargetPath -Source $source -Destination $destination
-                        if ($isContainer) {
+                        if ($itemMode -eq 'link') {
+                            $link = New-DistributionLink -Source $source -Destination $destination
+                            Write-ToolkitMessage -Kind Success -Text "  ✓ $($link.Target)（$($link.LinkType) 链接）"
+                            $successCount++
+                        }
+                        elseif ($isContainer) {
                             $excludePatterns = if ($null -ne $item.PSObject.Properties['exclude']) { @($item.exclude) } else { $script:DefaultExcludePatterns }
                             $mirror = Copy-DirectoryMirror -Source $source -Destination $destination -Exclude $excludePatterns
                             Write-ToolkitMessage -Kind Success -Text "  ✓ $($mirror.Target)（复制 $($mirror.CopiedFiles) 个文件，替换 $($mirror.RemovedFiles) 个）"
