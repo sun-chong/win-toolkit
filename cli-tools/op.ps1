@@ -28,7 +28,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.5.0
+    Version: 1.5.1
 #>
 
 param(
@@ -355,8 +355,11 @@ function Build-FzfInput {
         return @{ Lines = @(); Apps = @() }
     }
 
-    # 检测 pypinyin 可用性
+    # 检测 pypinyin 可用性；不可用时显式警告，避免拼音搜索静默失效
     $pypinyinAvailable = Test-Pypinyin
+    if (-not $pypinyinAvailable) {
+        Write-ToolkitMessage -Kind Warning -Text 'pypinyin 不可用，拼音搜索已禁用；安装：python -m pip install pypinyin'
+    }
 
     # 批量转换：中文走拼音，英文缩写
     # 网页条目名称带 "WebAPP：" 或 "WebGroup：" 前缀，需去掉后再转拼音，否则前缀中的中文字符会被错误转换
