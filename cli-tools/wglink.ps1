@@ -15,7 +15,8 @@
     - Links 中指向 Packages 的失效链接（包已卸载）→ 清理
     - Links 中存在同名普通文件（非链接）→ 视为冲突，跳过并提示
 
-    创建符号链接需要开发者模式或管理员权限，失败时给出中文提示。
+    创建符号链接需要管理员权限。非管理员运行时会自动弹出 UAC 提权重启，
+    原窗口等待并在结束后回放完整操作明细与退出码。
 
     使用方式：
     - wglink：扫描并一键补齐 / 修复所有链接
@@ -25,18 +26,28 @@
     显示帮助信息
     短参数：-h
 
+.PARAMETER ElevatedLog
+    内部使用：提权重启时的结果日志路径，无需手动指定
+
+.PARAMETER OriginalUserProfile
+    内部使用：提权前的用户目录，用于校验提权账户，无需手动指定
+
 .EXAMPLE
     wglink
     扫描 Packages 并一键创建 / 修复 Links 中的符号链接
 
 .NOTES
     Author: SUNC
-    Version: 1.0.0
+    Version: 1.1.0
 #>
 
 param(
     [Alias("h")]
-    [switch]$Help
+    [switch]$Help,
+
+    [string]$ElevatedLog,
+
+    [string]$OriginalUserProfile
 )
 
 # 公共库引导：从脚本目录向上查找仓库根
@@ -56,13 +67,73 @@ if ($Help) {
     exit
 }
 
+# 非管理员：通过 UAC 提权重启自身，等待结束后在原窗口回放结果
+if (-not $ElevatedLog -and -not (Test-ToolkitAdministrator)) {
+    $elevatedLogPath = Join-Path ([IO.Path]::GetTempPath()) "wglink-$([guid]::NewGuid().ToString('N')).log"
+    Write-ToolkitMessage -Kind Info -Text "创建符号链接需要管理员权限，正在请求 UAC 提权……"
+
+    try {
+        $elevatedProcess = Invoke-ToolkitElevation -ScriptPath $PSCommandPath -ArgumentList @(
+            '-ElevatedLog', $elevatedLogPath,
+            '-OriginalUserProfile', $env:USERPROFILE
+        )
+    }
+    catch {
+        Write-ToolkitMessage -Kind Error -Text "提权失败：$($_.Exception.Message)"
+        Write-ToolkitMessage -Kind Error -Text "请确认在 UAC 对话框中选择「是」，或改用管理员终端运行。"
+        exit 1
+    }
+
+    if (Test-Path -LiteralPath $elevatedLogPath) {
+        Get-Content -LiteralPath $elevatedLogPath -Encoding utf8 | ForEach-Object {
+            $parts = $_ -split "`t", 2
+            if ($parts.Count -eq 2) {
+                Write-ToolkitMessage -Kind $parts[0] -Text $parts[1]
+            }
+            else {
+                Write-Host $_
+            }
+        }
+        Remove-Item -LiteralPath $elevatedLogPath -Force -ErrorAction SilentlyContinue
+    }
+
+    exit $elevatedProcess.ExitCode
+}
+
+# 提权进程的消息输出：正常打印，同时写入结果日志供原窗口回放
+function Write-LinkMessage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Kind,
+        [Parameter(Mandatory = $true)][string]$Text
+    )
+
+    Write-ToolkitMessage -Kind $Kind -Text $Text
+    if (-not $ElevatedLog) { return }
+
+    try {
+        Add-Content -LiteralPath $ElevatedLog -Value "$Kind`t$Text" -Encoding utf8 -ErrorAction Stop
+    }
+    catch {
+        # 日志不可写不影响主流程，提权窗口仍会显示
+        Write-Verbose "写入提权结果日志失败：$($_.Exception.Message)"
+    }
+}
+
+# 账户校验：防止通过其他管理员账户提权后把链接建到错误的用户目录
+if ($ElevatedLog -and $OriginalUserProfile -and -not [string]::Equals(
+        $OriginalUserProfile, $env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) {
+    Write-LinkMessage -Kind Error -Text "提权账户与原账户不一致（原：$OriginalUserProfile，当前：$env:USERPROFILE），已取消。"
+    Write-LinkMessage -Kind Error -Text "请用当前登录账户提权，否则链接会建到错误的用户目录。"
+    exit 1
+}
+
 $PackagesDir = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
 $LinksDir = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links"
 
 # 前置检查：Packages 目录必须存在
 if (-not (Test-Path -LiteralPath $PackagesDir)) {
-    Write-ToolkitMessage -Kind Error -Text "未找到 WinGet 包目录：$PackagesDir"
-    Write-ToolkitMessage -Kind Error -Text "请确认 WinGet 便携包已安装（winget install --portable）。"
+    Write-LinkMessage -Kind Error -Text "未找到 WinGet 包目录：$PackagesDir"
+    Write-LinkMessage -Kind Error -Text "请确认 WinGet 便携包已安装（winget install --portable）。"
     exit 1
 }
 
@@ -87,7 +158,7 @@ foreach ($link in $ExistingLinks) {
     $targetPath = @($link.Target)[0]
     # 只清理指向 Packages 目录的链接，不碰用户自建的其他链接
     if ($targetPath -like "$PackagesDir*" -and -not (Test-Path -LiteralPath $targetPath)) {
-        Write-ToolkitMessage -Kind Warning -Text "清理失效链接：$($link.Name) → $targetPath"
+        Write-LinkMessage -Kind Warning -Text "清理失效链接：$($link.Name) → $targetPath"
         Remove-Item -LiteralPath $link.FullName -Force
         $CleanedCount++
     }
@@ -99,7 +170,7 @@ $Exes = Get-ChildItem -Path $PackagesDir -Directory | ForEach-Object {
 }
 
 if (-not $Exes) {
-    Write-ToolkitMessage -Kind Warning -Text "Packages 目录下未发现任何可执行程序。"
+    Write-LinkMessage -Kind Warning -Text "Packages 目录下未发现任何可执行程序。"
     exit 0
 }
 
@@ -108,7 +179,7 @@ foreach ($exe in $Exes) {
 
     # 包间重名：后面的包不再处理，避免互相覆盖
     if ($SeenNames.ContainsKey($exe.Name)) {
-        Write-ToolkitMessage -Kind Warning -Text "冲突跳过：$($exe.Name)（已由 $($SeenNames[$exe.Name]) 提供）"
+        Write-LinkMessage -Kind Warning -Text "冲突跳过：$($exe.Name)（已由 $($SeenNames[$exe.Name]) 提供）"
         $ConflictCount++
         continue
     }
@@ -119,7 +190,7 @@ foreach ($exe in $Exes) {
     if ($existing) {
         # 同名普通文件（非链接）视为冲突，不覆盖
         if ($existing.LinkType -ne "SymbolicLink") {
-            Write-ToolkitMessage -Kind Warning -Text "冲突跳过：$($exe.Name)（Links 中已存在普通文件，非链接）"
+            Write-LinkMessage -Kind Warning -Text "冲突跳过：$($exe.Name)（Links 中已存在普通文件，非链接）"
             $ConflictCount++
             continue
         }
@@ -143,19 +214,19 @@ foreach ($exe in $Exes) {
     try {
         New-Item -ItemType SymbolicLink -Path $linkPath -Target $exe.FullName -ErrorAction Stop | Out-Null
         $action = if ($existing) { "重建" } else { "新建" }
-        Write-ToolkitMessage -Kind Success -Text "${action}链接：$($exe.Name) → $($exe.FullName)"
+        Write-LinkMessage -Kind Success -Text "${action}链接：$($exe.Name) → $($exe.FullName)"
         if ($existing) { $RebuiltCount++ } else { $CreatedCount++ }
     }
     catch {
-        Write-ToolkitMessage -Kind Error -Text "创建失败：$($exe.Name) —— $($_.Exception.Message)"
-        Write-ToolkitMessage -Kind Error -Text "提示：创建符号链接需要开启 Windows 开发者模式，或以管理员身份运行。"
+        Write-LinkMessage -Kind Error -Text "创建失败：$($exe.Name) —— $($_.Exception.Message)"
+        Write-LinkMessage -Kind Error -Text "提示：请确认已在 UAC 对话框中选择「是」并具备管理员权限。"
         $FailedCount++
     }
 }
 
 # 汇总
 Write-Host ""
-Write-Host "完成：新建 $CreatedCount，跳过 $SkippedCount，重建 $RebuiltCount，清理 $CleanedCount，冲突 $ConflictCount，失败 $FailedCount"
+Write-LinkMessage -Kind Info -Text "完成：新建 $CreatedCount，跳过 $SkippedCount，重建 $RebuiltCount，清理 $CleanedCount，冲突 $ConflictCount，失败 $FailedCount"
 
 if ($FailedCount -gt 0) {
     exit 1
