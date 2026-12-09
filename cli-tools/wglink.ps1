@@ -38,7 +38,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.1.0
+    Version: 1.1.1
 #>
 
 param(
@@ -73,7 +73,7 @@ if (-not $ElevatedLog -and -not (Test-ToolkitAdministrator)) {
     Write-ToolkitMessage -Kind Info -Text "创建符号链接需要管理员权限，正在请求 UAC 提权……"
 
     try {
-        $elevatedProcess = Invoke-ToolkitElevation -ScriptPath $PSCommandPath -ArgumentList @(
+        $elevatedProcess = Invoke-ToolkitElevation -ScriptPath $PSCommandPath -WorkingDirectory $PSScriptRoot -ArgumentList @(
             '-ElevatedLog', $elevatedLogPath,
             '-OriginalUserProfile', $env:USERPROFILE
         )
@@ -84,7 +84,9 @@ if (-not $ElevatedLog -and -not (Test-ToolkitAdministrator)) {
         exit 1
     }
 
-    if (Test-Path -LiteralPath $elevatedLogPath) {
+    $elevatedLogItem = Get-Item -LiteralPath $elevatedLogPath -Force -ErrorAction SilentlyContinue
+
+    if ($elevatedLogItem -and $elevatedLogItem.Length -gt 0) {
         Get-Content -LiteralPath $elevatedLogPath -Encoding utf8 | ForEach-Object {
             $parts = $_ -split "`t", 2
             if ($parts.Count -eq 2) {
@@ -94,6 +96,13 @@ if (-not $ElevatedLog -and -not (Test-ToolkitAdministrator)) {
                 Write-Host $_
             }
         }
+    }
+    else {
+        Write-ToolkitMessage -Kind Error -Text "提权进程未返回任何结果（退出码 $($elevatedProcess.ExitCode)）。"
+        Write-ToolkitMessage -Kind Error -Text "请改用管理员终端运行，或查看提权窗口中的错误信息。"
+    }
+
+    if ($elevatedLogItem) {
         Remove-Item -LiteralPath $elevatedLogPath -Force -ErrorAction SilentlyContinue
     }
 
