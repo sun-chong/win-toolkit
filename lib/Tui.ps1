@@ -84,15 +84,16 @@ function Write-ToolkitScreenFrame {
     .SYNOPSIS
         从左上角输出一整帧文本
     .DESCRIPTION
-        光标归位后逐行写出，每行追加清除到行尾的 ANSI 序列，避免残留上一次的字符。
-        文本应由调用方补齐到目标宽度与高度。
+        光标归位后逐行写出；每行写入前用 EL 2 清除整行，避免残留上一帧的字符。
+        行尾不再追加清除序列：行恰好写满最后一列时，从最后一列开始的清除会擦掉
+        该列字符。文本应由调用方补齐到目标宽度与高度。
     .PARAMETER Text
         要输出的整帧文本，行之间用换行分隔
     .EXAMPLE
         Write-ToolkitScreenFrame -Text $frame
     .NOTES
         Author: SunChong
-        Version: 1.0.0
+        Version: 1.0.1
     #>
     [CmdletBinding()]
     param(
@@ -100,7 +101,7 @@ function Write-ToolkitScreenFrame {
     )
 
     $lines = $Text -split "`n"
-    $out = "`e[H" + (($lines | ForEach-Object { $_ + "`e[K" }) -join "`n")
+    $out = "`e[H" + (($lines | ForEach-Object { "`e[2K" + $_ }) -join "`n")
     [Console]::Out.Write($out)
 }
 
