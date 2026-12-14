@@ -98,7 +98,14 @@ function Read-TodoData {
         }
         $textProp = $entry.PSObject.Properties['text']
         $timeProp = $entry.PSObject.Properties['updatedAt']
-        if ($null -eq $textProp -or $textProp.Value -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$textProp.Value)) {
+        if ($null -eq $textProp) {
+            throw "待办数据格式错误：text 必须是非空字符串（$Path）"
+        }
+        # ConvertFrom-Json 会把形如 ISO 时间的正文自动转成 DateTime，这里转换回固定格式。
+        $textValue = $textProp.Value
+        if ($textValue -is [datetime]) { $textValue = $textValue.ToString('yyyy-MM-ddTHH:mm:ss') }
+        elseif ($textValue -is [datetimeoffset]) { $textValue = $textValue.ToString('yyyy-MM-ddTHH:mm:sszzz') }
+        if ($textValue -isnot [string] -or [string]::IsNullOrWhiteSpace($textValue)) {
             throw "待办数据格式错误：text 必须是非空字符串（$Path）"
         }
         if ($null -eq $timeProp) {
@@ -125,7 +132,7 @@ function Read-TodoData {
             throw "待办数据格式错误：updatedAt 必须是字符串（$Path）"
         }
         [pscustomobject]@{
-            Text      = [string]$textProp.Value
+            Text      = [string]$textValue
             UpdatedAt = $updated
         }
     }
@@ -350,9 +357,9 @@ function Format-TodoInputLine {
         (Format-ToolkitAnsi -Text $window -HexColor $script:TodoPalette.Text)
 }
 
-# 把终端光标移到输入位置并显示。
-function Show-TodoCursor {
-    param($State, [int]$Width, [int]$Height)
+# 计算输入光标列（1 基）；空缓冲区不调用 Get-DisplayWidth。
+function Get-TodoCursorColumn {
+    param($State, [int]$Width)
 
     $prompt = if ($State.Mode -eq 'Add') { ' 新增：' } else { ' 修改：' }
     $promptWidth = Get-DisplayWidth -Text $prompt
@@ -360,7 +367,15 @@ function Show-TodoCursor {
     $cursor = [math]::Max(0, [math]::Min([int]$State.InputCursor, $text.Length))
     $start = [math]::Max(0, [math]::Min([int]$State.InputViewStart, $cursor))
     $before = $text.Substring($start, $cursor - $start)
-    $col = [math]::Min([math]::Max(1, $Width), 1 + $promptWidth + (Get-DisplayWidth -Text $before))
+    $beforeWidth = if ($before.Length -gt 0) { Get-DisplayWidth -Text $before } else { 0 }
+    return [math]::Min([math]::Max(1, $Width), 1 + $promptWidth + $beforeWidth)
+}
+
+# 把终端光标移到输入位置并显示。
+function Show-TodoCursor {
+    param($State, [int]$Width, [int]$Height)
+
+    $col = Get-TodoCursorColumn -State $State -Width $Width
     $row = [math]::Max(1, $Height - 1)
     [Console]::Out.Write("`e[?25h`e[$row;${col}H")
 }
@@ -652,6 +667,52 @@ function Invoke-TodoKey {
     return $false
 }
 
+# todo 的视口：允许 40×8 以上的窄窗口，宽度 <50 时由渲染层隐藏时间列。
+function Get-TodoViewSize {
+    param(
+        [int]$WindowWidth,
+        [int]$WindowHeight
+    )
+
+    return Get-ToolkitTuiViewSize -WindowWidth $WindowWidth -WindowHeight $WindowHeight -Full -MinWidth 40 -MinHeight 8
+}
+
+# 过小窗口下的按键语义：浏览态退出，输入态取消输入，其余忽略。
+function Get-TodoSmallViewAction {
+    param(
+        [System.ConsoleKeyInfo]$Key,
+        $State
+    )
+
+    if (Test-ToolkitCtrlCKey -Key $Key) {
+        if ($State.Mode -eq 'Browse') { return 'Quit' }
+        return 'CancelEdit'
+    }
+    if ($Key.Key -eq 'Q') {
+        if ($State.Mode -eq 'Browse') { return 'Quit' }
+        return 'Ignore'
+    }
+    if ($Key.Key -eq 'Escape') {
+        if ($State.Mode -eq 'Browse') { return 'Quit' }
+        return 'CancelEdit'
+    }
+    return 'Ignore'
+}
+
+# 依次处理一次读到的按键；遇到退出键立即停止，避免执行排队中的后续按键。
+function Invoke-TodoKeyQueue {
+    param(
+        [object[]]$Keys = @(),
+        $State,
+        [string]$Path
+    )
+
+    foreach ($key in $Keys) {
+        if (Invoke-TodoKey -Key $key -State $State -Path $Path) { return $true }
+    }
+    return $false
+}
+
 # TUI 主循环：读取数据、备用屏渲染、按键处理与清理。
 function Invoke-TodoTui {
     param(
@@ -680,24 +741,28 @@ function Invoke-TodoTui {
         while (-not $quit) {
             $width = [Console]::WindowWidth
             $height = [Console]::WindowHeight
-            $view = Get-ToolkitTuiViewSize -WindowWidth $width -WindowHeight $height -Full
+            $view = Get-TodoViewSize -WindowWidth $width -WindowHeight $height
 
             if ($view.TooSmall) {
                 $message = "请将窗口调整为至少 $($view.MinWidth)×$($view.MinHeight)（当前 ${width}×${height}）"
+                $lastViewKey = $null
+                [Console]::Out.Write("`e[?25l")
                 Clear-ToolkitScreen
                 [Console]::Out.Write((Format-ToolkitDisplayText -Text $message -Width ([math]::Max(1, $width)) -Align Center -Truncate))
                 while ([Console]::KeyAvailable) {
                     $key = [Console]::ReadKey($true)
-                    if ((Test-ToolkitCtrlCKey -Key $key) -or $key.Key -eq 'Q' -or $key.Key -eq 'Escape') { $quit = $true }
+                    switch (Get-TodoSmallViewAction -Key $key -State $state) {
+                        'Quit' { $quit = $true }
+                        'CancelEdit' { Exit-TodoInputMode -State $state }
+                    }
                 }
                 Start-Sleep -Milliseconds 100
                 continue
             }
 
-            while ([Console]::KeyAvailable) {
-                $key = [Console]::ReadKey($true)
-                if (Invoke-TodoKey -Key $key -State $state -Path $Path) { $quit = $true }
-            }
+            $keys = [System.Collections.Generic.List[System.ConsoleKeyInfo]]::new()
+            while ([Console]::KeyAvailable) { [void]$keys.Add([Console]::ReadKey($true)) }
+            if (Invoke-TodoKeyQueue -Keys @($keys) -State $state -Path $Path) { $quit = $true }
 
             $viewKey = "$($view.Width)x$($view.Height)"
             if ($state.NeedsRedraw -or $viewKey -ne $lastViewKey) {
