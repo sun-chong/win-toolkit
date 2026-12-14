@@ -4,6 +4,7 @@
 
 .DESCRIPTION
     在终端中管理本地待办：↑↓ 选择，a 新增，e 修改，d 立即永久删除，q 退出。
+    浏览态底部 3 行详情显示选中待办的完整文本，输入态隐藏。
     待办保存在脚本同目录的 todo.config.json 中，每次变更立即写入。
     使用 -l 不进入界面，直接列出现有待办。
 
@@ -27,7 +28,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 1.0.0
+    Version: 1.1.0
 #>
 
 param(
@@ -314,6 +315,72 @@ function Format-TodoPlain {
     return $truncated + '…' + (' ' * [math]::Max(0, $Width - $truncatedWidth - 1))
 }
 
+# 按显示宽度折行，最多 MaxLines 行；超出行数时最后一行截断补省略号。
+function Split-TodoWrappedLines {
+    param(
+        [string]$Text,
+        [int]$Width,
+        [int]$MaxLines
+    )
+
+    if ($Width -le 0 -or $MaxLines -le 0) { return @() }
+
+    $clean = ($Text -replace '[\r\n\t]', ' ').Trim()
+    if ([string]::IsNullOrEmpty($clean)) { return @() }
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $current = [System.Text.StringBuilder]::new()
+    $currentWidth = 0
+    foreach ($ch in $clean.ToCharArray()) {
+        $charWidth = Get-DisplayWidth -Text ([string]$ch)
+        if ($currentWidth + $charWidth -gt $Width) {
+            if ($currentWidth -eq 0) {
+                # 单个字符宽于目标宽度（Width=1 时的 CJK）：丢弃该字符，保持定宽。
+                $lines.Add(' ' * $Width)
+                continue
+            }
+            $lines.Add($current.ToString() + (' ' * ($Width - $currentWidth)))
+            [void]$current.Clear()
+            $currentWidth = 0
+        }
+        [void]$current.Append($ch)
+        $currentWidth += $charWidth
+    }
+    if ($currentWidth -gt 0) { $lines.Add($current.ToString() + (' ' * ($Width - $currentWidth))) }
+
+    if ($lines.Count -gt $MaxLines) {
+        $kept = $lines.GetRange(0, $MaxLines)
+        $last = $kept[$MaxLines - 1].TrimEnd()
+        $truncated = Format-ToolkitDisplayText -Text $last -Width ($Width - 1) -Truncate -NoPad
+        $kept[$MaxLines - 1] = Format-TodoPlain -Text ($truncated + '…') -Width $Width
+        return @($kept)
+    }
+    return @($lines)
+}
+
+# 底部详情区：显示选中项完整文本，缩进 2 空格，最多 Height 行。
+function Format-TodoDetailLines {
+    param(
+        $State,
+        [int]$Width,
+        [int]$Height
+    )
+
+    $indent = if ($Width -ge 3) { '  ' } else { '' }
+    $textWidth = [math]::Max(1, $Width - (Get-DisplayWidth -Text $indent))
+    $texts = @()
+    if ($State.SelectedIndex -ge 0 -and $State.SelectedIndex -lt $State.Items.Count) {
+        $texts = @(Split-TodoWrappedLines -Text ([string]$State.Items[$State.SelectedIndex].Text) -Width $textWidth -MaxLines $Height)
+    }
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $Height; $i++) {
+        if ($i -lt $texts.Count) { $lines.Add($indent + $texts[$i]) }
+        else { $lines.Add(' ' * $Width) }
+    }
+    return @($lines)
+}
+
 # 十六进制颜色转 RGB 三元组。
 function Get-TodoRgb {
     param([string]$HexColor)
@@ -360,7 +427,7 @@ function New-TodoState {
     }
 }
 
-# 计算标题、分隔、列表、输入行与按键栏的行分布。
+# 计算标题、分隔、列表、详情、输入行与按键栏的行分布。
 function Get-TodoLayout {
     param(
         [int]$Width,
@@ -368,16 +435,20 @@ function Get-TodoLayout {
         [string]$Mode = 'Browse'
     )
 
+    $detailHeight = if ($Mode -eq 'Browse') { 3 } else { 0 }
+    $detailSeparator = if ($detailHeight -gt 0) { 1 } else { 0 }
     $inputHeight = if ($Mode -eq 'Browse') { 0 } else { 1 }
-    $listHeight = [math]::Max(1, $Height - 2 - 1 - $inputHeight)
+    $listHeight = [math]::Max(1, $Height - 2 - $detailSeparator - $detailHeight - $inputHeight - 1)
     return [pscustomobject]@{
-        Width       = $Width
-        Height      = $Height
-        ListTop     = 2
-        ListHeight  = $listHeight
-        InputTop    = 2 + $listHeight
-        InputHeight = $inputHeight
-        FooterTop   = $Height - 1
+        Width        = $Width
+        Height       = $Height
+        ListTop      = 2
+        ListHeight   = $listHeight
+        DetailTop    = 2 + $listHeight + $detailSeparator
+        DetailHeight = $detailHeight
+        InputTop     = 2 + $listHeight + $detailSeparator + $detailHeight
+        InputHeight  = $inputHeight
+        FooterTop    = $Height - 1
     }
 }
 
@@ -662,6 +733,13 @@ function Format-TodoFrame {
             else {
                 $lines.Add(' ' * $Width)
             }
+        }
+    }
+
+    if ($layout.DetailHeight -gt 0) {
+        $lines.Add((Format-ToolkitAnsi -Text ('─' * $Width) -HexColor $script:TodoPalette.Muted))
+        foreach ($detailLine in (Format-TodoDetailLines -State $State -Width $Width -Height $layout.DetailHeight)) {
+            $lines.Add((Format-ToolkitAnsi -Text $detailLine -HexColor $script:TodoPalette.Text))
         }
     }
 
