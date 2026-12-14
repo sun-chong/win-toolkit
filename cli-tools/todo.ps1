@@ -331,11 +331,14 @@ function Split-TodoWrappedLines {
     $lines = [System.Collections.Generic.List[string]]::new()
     $current = [System.Text.StringBuilder]::new()
     $currentWidth = 0
-    foreach ($ch in $clean.ToCharArray()) {
-        $charWidth = Get-DisplayWidth -Text ([string]$ch)
-        if ($currentWidth + $charWidth -gt $Width) {
+    # 按完整文本元素遍历，避免把代理对（emoji 等）切成两半。
+    $elements = [System.Globalization.StringInfo]::GetTextElementEnumerator($clean)
+    while ($elements.MoveNext()) {
+        $element = [string]$elements.Current
+        $elementWidth = Get-DisplayWidth -Text $element
+        if ($currentWidth + $elementWidth -gt $Width) {
             if ($currentWidth -eq 0) {
-                # 单个字符宽于目标宽度（Width=1 时的 CJK）：丢弃该字符，保持定宽。
+                # 单个文本元素宽于目标宽度（Width=1 时的 CJK）：丢弃该元素，保持定宽。
                 $lines.Add(' ' * $Width)
                 continue
             }
@@ -343,16 +346,25 @@ function Split-TodoWrappedLines {
             [void]$current.Clear()
             $currentWidth = 0
         }
-        [void]$current.Append($ch)
-        $currentWidth += $charWidth
+        [void]$current.Append($element)
+        $currentWidth += $elementWidth
     }
     if ($currentWidth -gt 0) { $lines.Add($current.ToString() + (' ' * ($Width - $currentWidth))) }
 
     if ($lines.Count -gt $MaxLines) {
         $kept = $lines.GetRange(0, $MaxLines)
         $last = $kept[$MaxLines - 1].TrimEnd()
-        $truncated = Format-ToolkitDisplayText -Text $last -Width ($Width - 1) -Truncate -NoPad
-        $kept[$MaxLines - 1] = Format-TodoPlain -Text ($truncated + '…') -Width $Width
+        $truncated = [System.Text.StringBuilder]::new()
+        $used = 0
+        $lastElements = [System.Globalization.StringInfo]::GetTextElementEnumerator($last)
+        while ($lastElements.MoveNext()) {
+            $element = [string]$lastElements.Current
+            $elementWidth = Get-DisplayWidth -Text $element
+            if ($used + $elementWidth -gt ($Width - 1)) { break }
+            [void]$truncated.Append($element)
+            $used += $elementWidth
+        }
+        $kept[$MaxLines - 1] = Format-TodoPlain -Text ($truncated.ToString() + '…') -Width $Width
         return @($kept)
     }
     return @($lines)
