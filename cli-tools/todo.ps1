@@ -51,6 +51,8 @@ Import-Module (Join-Path $toolkitRoot 'lib\Toolkit.psd1') -Force
 $script:TodoPalette = @{
     Accent              = '#4CC2FF'
     Text                = '#E6EDF3'
+    Green               = '#4ECB71'
+    Yellow              = '#E3B341'
     Muted               = '#8B949E'
     Error               = '#FF6B6B'
     SelectionForeground = '#F0F6FC'
@@ -158,23 +160,136 @@ function Save-TodoData {
     Write-ToolkitJson -Path $Path -Data $data -AsArray
 }
 
-# -l 模式：逐行输出序号、正文与最后更新时间。
+# 完整时间文本。
+function Format-TodoTimeText {
+    param([datetimeoffset]$Time)
+
+    return $Time.ToString('yyyy-MM-dd HH:mm:ss')
+}
+
+# 时间颜色：今天绿色、7 天内黄色、更早弱化色。
+function Get-TodoTimeColor {
+    param(
+        [datetimeoffset]$Time,
+        [datetime]$Now = (Get-Date)
+    )
+
+    $days = ($Now.Date - $Time.LocalDateTime.Date).TotalDays
+    if ($days -le 0) { return $script:TodoPalette.Green }
+    if ($days -le 7) { return $script:TodoPalette.Yellow }
+    return $script:TodoPalette.Muted
+}
+
+# 汇总：总数、今天更新数、最近更新时间。
+function Get-TodoSummary {
+    param(
+        [object[]]$Items = @(),
+        [datetime]$Now = (Get-Date)
+    )
+
+    $today = 0
+    $latest = $null
+    foreach ($item in $Items) {
+        if ($item.UpdatedAt.LocalDateTime.Date -eq $Now.Date) { $today++ }
+        if ($null -eq $latest -or $item.UpdatedAt -gt $latest) { $latest = $item.UpdatedAt }
+    }
+
+    return [pscustomobject]@{
+        Total  = $Items.Count
+        Today  = $today
+        Latest = $latest
+    }
+}
+
+# 按显示宽度拼接彩色片段；超宽时截断最后一个片段并补齐。
+function Format-TodoSegmentsLine {
+    param(
+        [object[]]$Segments,
+        [int]$Width
+    )
+
+    $line = ''
+    $used = 0
+    foreach ($segment in $Segments) {
+        $text = [string]$segment.Text
+        $textWidth = Get-DisplayWidth -Text $text
+        if ($used + $textWidth -gt $Width) {
+            $remain = $Width - $used
+            if ($remain -gt 0) {
+                $part = Format-TodoPlain -Text $text -Width $remain
+                $line += Format-ToolkitAnsi -Text $part -HexColor $segment.Color
+            }
+            $used = $Width
+            break
+        }
+        $line += Format-ToolkitAnsi -Text $text -HexColor $segment.Color
+        $used += $textWidth
+    }
+    if ($used -lt $Width) { $line += ' ' * ($Width - $used) }
+    return $line
+}
+
+# 顶部汇总行：待办 · 共 N 项 · 今天更新 N 项 · 最近 完整时间。
+function Format-TodoSummaryLine {
+    param(
+        [object[]]$Items = @(),
+        [int]$Width,
+        [bool]$UseColor = $true,
+        [datetime]$Now = (Get-Date)
+    )
+
+    $summary = Get-TodoSummary -Items $Items -Now $Now
+    $segments = @(
+        @{ Text = ' 待办'; Color = $script:TodoPalette.Accent }
+        @{ Text = (' · 共 ' + $summary.Total + ' 项'); Color = $script:TodoPalette.Text }
+        @{ Text = (' · 今天更新 ' + $summary.Today + ' 项'); Color = $(if ($summary.Today -gt 0) { $script:TodoPalette.Green } else { $script:TodoPalette.Muted }) }
+    )
+    if ($null -ne $summary.Latest) {
+        $segments += @{ Text = (' · 最近 ' + (Format-TodoTimeText -Time $summary.Latest)); Color = (Get-TodoTimeColor -Time $summary.Latest -Now $Now) }
+    }
+
+    if (-not $UseColor) {
+        return Format-TodoPlain -Text (-join ($segments | ForEach-Object { $_.Text })) -Width $Width
+    }
+    return Format-TodoSegmentsLine -Segments $segments -Width $Width
+}
+
+# -l 模式：仿 om 退出快照，输出汇总与带颜色/完整时间的列表。
 function Write-TodoList {
     param(
-        [Parameter(Mandatory = $true)][string]$Path
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$Width = 0,
+        [switch]$NoColor
     )
 
     $items = @(Read-TodoData -Path $Path)
+    if ($Width -le 0) { $Width = [math]::Max(40, (Get-ToolkitConsoleWidth -Default 100)) }
+    $useColor = -not $NoColor -and -not [Console]::IsOutputRedirected
+
+    Write-Output (Format-TodoSummaryLine -Items $items -Width $Width -UseColor:$useColor)
+
     if ($items.Count -eq 0) {
-        Write-Output '没有待办'
+        $hint = '  （没有待办）'
+        if ($useColor) { Write-Output (Format-ToolkitAnsi -Text (Format-TodoPlain -Text $hint -Width $Width) -HexColor $script:TodoPalette.Muted) }
+        else { Write-Output (Format-TodoPlain -Text $hint -Width $Width) }
         return
     }
 
+    $timeWidth = 21
     $index = 0
     foreach ($item in $items) {
         $index++
-        $time = $item.UpdatedAt.ToString('MM-dd HH:mm')
-        Write-Output ('{0,2}. {1}  {2}' -f $index, $item.Text, $time)
+        $prefix = ' {0,2}. ' -f $index
+        $time = Format-TodoTimeText -Time $item.UpdatedAt
+        $textWidth = [math]::Max(1, $Width - (Get-DisplayWidth -Text $prefix) - $timeWidth)
+        $text = Format-TodoPlain -Text ([string]$item.Text) -Width $textWidth
+        $segments = @(
+            @{ Text = $prefix; Color = $script:TodoPalette.Accent }
+            @{ Text = $text; Color = $script:TodoPalette.Text }
+            @{ Text = ('  ' + $time); Color = (Get-TodoTimeColor -Time $item.UpdatedAt) }
+        )
+        if ($useColor) { Write-Output (Format-TodoSegmentsLine -Segments $segments -Width $Width) }
+        else { Write-Output (Format-TodoPlain -Text (-join ($segments | ForEach-Object { $_.Text })) -Width $Width) }
     }
 }
 
@@ -211,13 +326,16 @@ function Get-TodoRgb {
     )
 }
 
-# 选中行：整行背景高亮。
-function Format-TodoSelectedLine {
-    param([string]$Text)
+# 带背景色的片段，用于选中行整行高亮。
+function Format-TodoBackgroundSegment {
+    param(
+        [string]$Text,
+        [string]$Foreground,
+        [string]$Background
+    )
 
-    $background = Get-ToolkitMixedHex -HexColor $script:TodoPalette.Accent -Percent 24
-    $bg = Get-TodoRgb -HexColor $background
-    $fg = Get-TodoRgb -HexColor $script:TodoPalette.SelectionForeground
+    $fg = Get-TodoRgb -HexColor $Foreground
+    $bg = Get-TodoRgb -HexColor $Background
     return ("`e[48;2;$($bg[0]);$($bg[1]);$($bg[2])m`e[38;2;$($fg[0]);$($fg[1]);$($fg[2])m$Text`e[0m")
 }
 
@@ -260,7 +378,6 @@ function Get-TodoLayout {
         InputTop    = 2 + $listHeight
         InputHeight = $inputHeight
         FooterTop   = $Height - 1
-        ShowTime    = ($Width -ge 50)
     }
 }
 
@@ -291,49 +408,30 @@ function Update-TodoScroll {
     if ($State.ScrollOffset -lt 0) { $State.ScrollOffset = 0 }
 }
 
-# 标题行：待办 与数量分色。
-function Format-TodoTitleLine {
-    param([int]$Count, [int]$Width)
-
-    $head = ' 待办'
-    $tail = "  $Count 项"
-    $headWidth = Get-DisplayWidth -Text $head
-    $tailWidth = Get-DisplayWidth -Text $tail
-    if (($headWidth + $tailWidth) -gt $Width) {
-        return Format-ToolkitAnsi -Text (Format-TodoPlain -Text ($head + $tail) -Width $Width) -HexColor $script:TodoPalette.Accent
-    }
-    return (Format-ToolkitAnsi -Text $head -HexColor $script:TodoPalette.Accent) +
-        (Format-ToolkitAnsi -Text $tail -HexColor $script:TodoPalette.Muted) +
-        (' ' * ($Width - $headWidth - $tailWidth))
-}
-
-# 列表行：选中项整行高亮，时间右对齐、弱化色。
+# 列表行：选中项整行高亮；时间按更新时间单独着色。
 function Format-TodoRow {
     param(
         $Item,
         [bool]$Selected,
-        [int]$Width,
-        [bool]$ShowTime
+        [int]$Width
     )
 
     $pointer = if ($Selected) { '▸ ' } else { '  ' }
-    $time = $Item.UpdatedAt.ToString('MM-dd HH:mm')
-    $timeWidth = if ($ShowTime) { 13 } else { 0 }
+    $time = Format-TodoTimeText -Time $Item.UpdatedAt
+    $timeColor = Get-TodoTimeColor -Time $Item.UpdatedAt
+    $timeWidth = 21
     $textWidth = [math]::Max(1, $Width - 2 - $timeWidth)
     $text = Format-TodoPlain -Text ([string]$Item.Text) -Width $textWidth
 
     if ($Selected) {
-        $plain = if ($ShowTime) { $pointer + $text + '  ' + $time } else { $pointer + $text }
-        return Format-TodoSelectedLine -Text $plain
-    }
-
-    if ($ShowTime) {
-        return (Format-ToolkitAnsi -Text $pointer -HexColor $script:TodoPalette.Accent) +
-            (Format-ToolkitAnsi -Text $text -HexColor $script:TodoPalette.Text) +
-            (Format-ToolkitAnsi -Text ('  ' + $time) -HexColor $script:TodoPalette.Muted)
+        $background = Get-ToolkitMixedHex -HexColor $script:TodoPalette.Accent -Percent 24
+        return (Format-TodoBackgroundSegment -Text $pointer -Foreground $script:TodoPalette.Accent -Background $background) +
+            (Format-TodoBackgroundSegment -Text $text -Foreground $script:TodoPalette.SelectionForeground -Background $background) +
+            (Format-TodoBackgroundSegment -Text ('  ' + $time) -Foreground $timeColor -Background $background)
     }
     return (Format-ToolkitAnsi -Text $pointer -HexColor $script:TodoPalette.Accent) +
-        (Format-ToolkitAnsi -Text $text -HexColor $script:TodoPalette.Text)
+        (Format-ToolkitAnsi -Text $text -HexColor $script:TodoPalette.Text) +
+        (Format-ToolkitAnsi -Text ('  ' + $time) -HexColor $timeColor)
 }
 
 # 输入行：提示 + 文本窗口；记录横向滚动起点供光标定位。
@@ -540,7 +638,7 @@ function Format-TodoFrame {
     Update-TodoScroll -State $State -ListHeight $layout.ListHeight
 
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add((Format-TodoTitleLine -Count $State.Items.Count -Width $Width))
+    $lines.Add((Format-TodoSummaryLine -Items @($State.Items) -Width $Width))
     $lines.Add((Format-ToolkitAnsi -Text ('─' * $Width) -HexColor $script:TodoPalette.Muted))
 
     if ($State.Items.Count -eq 0) {
@@ -559,7 +657,7 @@ function Format-TodoFrame {
         for ($row = 0; $row -lt $layout.ListHeight; $row++) {
             $index = $State.ScrollOffset + $row
             if ($index -lt $State.Items.Count) {
-                $lines.Add((Format-TodoRow -Item $State.Items[$index] -Selected ($index -eq $State.SelectedIndex) -Width $Width -ShowTime $layout.ShowTime))
+                $lines.Add((Format-TodoRow -Item $State.Items[$index] -Selected ($index -eq $State.SelectedIndex) -Width $Width))
             }
             else {
                 $lines.Add(' ' * $Width)
