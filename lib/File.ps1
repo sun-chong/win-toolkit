@@ -50,16 +50,19 @@ function Read-ToolkitJson {
         解析结果转换为哈希表（嵌套对象同样转换），默认返回 PSCustomObject
     .PARAMETER ThrowOnError
         文件不存在、为空或解析失败时抛异常，而不是返回 -Default
+    .PARAMETER NoEnumerate
+        保留根节点的数组形态：单元素数组不会被展开为单个对象，空数组保持为空数组
     .NOTES
         Author: SUNC
-        Version: 1.1.0
+        Version: 1.2.0
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [object]$Default = @{},
         [switch]$AsHashtable,
-        [switch]$ThrowOnError
+        [switch]$ThrowOnError,
+        [switch]$NoEnumerate
     )
 
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -82,7 +85,9 @@ function Read-ToolkitJson {
     }
 
     try {
-        return ($json | ConvertFrom-Json -AsHashtable:$AsHashtable -ErrorAction Stop)
+        $parsed = $json | ConvertFrom-Json -AsHashtable:$AsHashtable -NoEnumerate:$NoEnumerate -ErrorAction Stop
+        if ($NoEnumerate) { return ,$parsed }
+        return $parsed
     }
     catch {
         if ($ThrowOnError) { throw "JSON 解析失败：$Path — $($_.Exception.Message)" }
@@ -99,14 +104,17 @@ function Write-ToolkitJson {
         JSON 文件路径
     .PARAMETER Data
         要序列化的对象
+    .PARAMETER AsArray
+        把输入序列化为 JSON 数组；空集合写为 []
     .NOTES
         Author: SUNC
-        Version: 1.0.0
+        Version: 1.1.0
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)]$Data
+        [Parameter(Mandatory = $true)]$Data,
+        [switch]$AsArray
     )
 
     $parent = Split-Path -Parent $Path
@@ -114,6 +122,12 @@ function Write-ToolkitJson {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
 
-    $json = $Data | ConvertTo-Json -Depth 10
+    $json = if ($AsArray) {
+        if ($Data -is [System.Collections.ICollection] -and $Data.Count -eq 0) { '[]' }
+        else { $Data | ConvertTo-Json -Depth 10 -AsArray }
+    }
+    else {
+        $Data | ConvertTo-Json -Depth 10
+    }
     [System.IO.File]::WriteAllText($Path, $json, [System.Text.UTF8Encoding]::new($false))
 }

@@ -40,7 +40,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.0.2
+    Version: 1.0.3
 #>
 
 param(
@@ -473,35 +473,6 @@ function Get-PerfCardTitle {
     return "$bar $nameColored" + (' ' * $pad) + $right
 }
 
-# 计算默认/全屏视口的尺寸、偏移与最小限制。
-function Get-PerfViewSize {
-    param(
-        [int]$WindowWidth,
-        [int]$WindowHeight,
-        [bool]$Full = $false
-    )
-    if ($Full) {
-        return [pscustomobject]@{
-            Width     = $WindowWidth
-            Height    = $WindowHeight
-            OffsetX   = 0
-            OffsetY   = 0
-            MinWidth  = 60
-            MinHeight = 11
-        }
-    }
-    $width = [math]::Min(100, $WindowWidth)
-    $height = [math]::Min(30, $WindowHeight)
-    return [pscustomobject]@{
-        Width     = $width
-        Height    = $height
-        OffsetX   = 0
-        OffsetY   = 0
-        MinWidth  = 60
-        MinHeight = 11
-    }
-}
-
 # 计算 C 版网格的卡片宽高与图表行数。
 function Get-PerfLayout {
     param(
@@ -703,30 +674,6 @@ function Get-PerfSnapshot {
     }
 }
 
-# 检查是否为支持 VT 的交互式终端。
-function Test-PerfConsoleEnvironment {
-    try {
-        if ([Console]::IsOutputRedirected -or [Console]::IsErrorRedirected -or [Console]::IsInputRedirected) { return $false }
-        $vt = $Host.UI.PSObject.Properties['SupportsVirtualTerminal']
-        if ($null -eq $vt -or -not $vt.Value) { return $false }
-        $width = [Console]::WindowWidth
-        $height = [Console]::WindowHeight
-        return ($width -gt 0 -and $height -gt 0)
-    } catch {
-        return $false
-    }
-}
-
-# 进入备用屏并隐藏光标。
-function Enter-PerfAltScreen {
-    [Console]::Out.Write("`e[?1049h`e[?25l")
-}
-
-# 恢复光标与主屏幕。
-function Exit-PerfAltScreen {
-    [Console]::Out.Write("`e[?25h`e[?1049l")
-}
-
 # 在主屏打印退出快照。
 function Write-PerfExitSnapshot {
     param(
@@ -795,7 +742,7 @@ function Invoke-PerfMain {
         Invoke-PerfSimple -Interval $Interval
         return
     }
-    if (-not (Test-PerfConsoleEnvironment)) {
+    if (-not (Test-ToolkitTuiConsole)) {
         Write-ToolkitMessage -Kind Error -Text 'perf 需要在支持 ANSI 的交互式终端中运行'
         exit 1
     }
@@ -819,10 +766,10 @@ function Invoke-PerfMain {
         $static = Get-PerfStaticInfo
         $sampler = New-PerfPdhSampler
 
-        Enter-PerfAltScreen
+        Enter-ToolkitAltScreen
         $entered = $true
         [Console]::TreatControlCAsInput = $true
-        [Console]::Out.Write("`e[H`e[2J")
+        Clear-ToolkitScreen
         [Console]::Out.Write('正在采样…')
 
         $sampler.Init()
@@ -835,18 +782,18 @@ function Invoke-PerfMain {
         while ($running) {
             $width = [Console]::WindowWidth
             $height = [Console]::WindowHeight
-            $view = Get-PerfViewSize -WindowWidth $width -WindowHeight $height -Full $fullScreen
-            if ($width -lt $view.MinWidth -or $height -lt $view.MinHeight) {
+            $view = Get-ToolkitTuiViewSize -WindowWidth $width -WindowHeight $height -Full:$fullScreen
+            if ($view.TooSmall) {
                 $modeText = if ($fullScreen) { '全屏' } else { '默认 100×30' }
                 $message = "请将窗口调整为至少 $($view.MinWidth)×$($view.MinHeight)（$modeText；当前 ${width}×${height}）"
-                [Console]::Out.Write("`e[H`e[2J")
+                Clear-ToolkitScreen
                 [Console]::Out.Write((Format-ToolkitDisplayText -Text $message -Width $width -Align Center))
                 while ([Console]::KeyAvailable) {
                     $key = [Console]::ReadKey($true)
-                    $isCtrlC = ($key.Key -eq 'C') -and (($key.Modifiers -band [ConsoleModifiers]::Control) -ne 0)
+                    $isCtrlC = Test-ToolkitCtrlCKey -Key $key
                     if ($key.Key -eq 'F') {
                         $fullScreen = -not $fullScreen
-                        [Console]::Out.Write("`e[H`e[2J")
+                        Clear-ToolkitScreen
                         $lastViewKey = $null
                         break
                     }
@@ -873,24 +820,19 @@ function Invoke-PerfMain {
 
             $layout = Get-PerfLayout -Width $view.Width -Height $view.Height
             $frame = Render-PerfFrame -Snapshot $snapshot -History $histories -Layout $layout -Static $static -Now (Get-Date)
-            $viewKey = "$($view.Width)x$($view.Height)@$($view.OffsetX),$($view.OffsetY)"
+            $viewKey = "$($view.Width)x$($view.Height)"
             if ($viewKey -ne $lastViewKey) {
-                [Console]::Out.Write("`e[H`e[2J")
+                Clear-ToolkitScreen
                 $lastViewKey = $viewKey
             }
-            $frameLines = $frame -split "`n"
-            $prefix = ' ' * $view.OffsetX
-            $out = "`e[H"
-            if ($view.OffsetY -gt 0) { $out += ("`n" * $view.OffsetY) }
-            $out += (($frameLines | ForEach-Object { $prefix + $_ + "`e[K" }) -join "`n")
-            [Console]::Out.Write($out)
+            Write-ToolkitScreenFrame -Text $frame
 
             while ([Console]::KeyAvailable) {
                 $key = [Console]::ReadKey($true)
-                $isCtrlC = ($key.Key -eq 'C') -and (($key.Modifiers -band [ConsoleModifiers]::Control) -ne 0)
+                $isCtrlC = Test-ToolkitCtrlCKey -Key $key
                 if ($key.Key -eq 'F') {
                     $fullScreen = -not $fullScreen
-                    [Console]::Out.Write("`e[H`e[2J")
+                    Clear-ToolkitScreen
                     $lastViewKey = $null
                     break
                 }
@@ -909,7 +851,7 @@ function Invoke-PerfMain {
         $fatalMessage = "perf 运行失败：$($_.Exception.Message)"
     } finally {
         try { [Console]::TreatControlCAsInput = $false } catch { $null = $_ }
-        if ($entered) { try { Exit-PerfAltScreen } catch { $null = $_ } }
+        if ($entered) { try { Exit-ToolkitAltScreen } catch { $null = $_ } }
         if ($static) { Write-PerfExitSnapshot -Snapshot $snapshot -Static $static -Now (Get-Date) }
         if ($sampler) { $sampler.Dispose() }
     }

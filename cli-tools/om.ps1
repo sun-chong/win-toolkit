@@ -40,7 +40,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 1.0.0
+    Version: 1.0.1
 #>
 
 param(
@@ -953,32 +953,6 @@ function Invoke-OmSimple {
     }
 }
 
-# 计算默认/全屏视口尺寸与最小限制。
-function Get-OmViewSize {
-    param(
-        [int]$WindowWidth,
-        [int]$WindowHeight,
-        [switch]$Full
-    )
-
-    $minWidth = 70
-    $minHeight = 20
-    if ($Full) {
-        $width = $WindowWidth
-        $height = $WindowHeight
-    } else {
-        $width = [math]::Min(100, $WindowWidth)
-        $height = [math]::Min(40, $WindowHeight)
-    }
-    return [pscustomobject]@{
-        Width     = $width
-        Height    = $height
-        MinWidth  = $minWidth
-        MinHeight = $minHeight
-        TooSmall  = ($width -lt $minWidth -or $height -lt $minHeight)
-    }
-}
-
 # 详情区高度：高窗口 4 行，矮窗口 2 行。
 function Get-OmDetailHeight {
     param([int]$ViewHeight)
@@ -1241,30 +1215,6 @@ function Render-OmFrame {
     return ($lines -join "`n")
 }
 
-# 检查是否为支持 VT 的交互式终端。
-function Test-OmConsoleEnvironment {
-    try {
-        if ([Console]::IsOutputRedirected -or [Console]::IsErrorRedirected -or [Console]::IsInputRedirected) { return $false }
-        $vt = $Host.UI.PSObject.Properties['SupportsVirtualTerminal']
-        if ($null -eq $vt -or -not $vt.Value) { return $false }
-        $width = [Console]::WindowWidth
-        $height = [Console]::WindowHeight
-        return ($width -gt 0 -and $height -gt 0)
-    } catch {
-        return $false
-    }
-}
-
-# 进入备用屏并隐藏光标。
-function Enter-OmAltScreen {
-    [Console]::Out.Write("`e[?1049h`e[?25l")
-}
-
-# 恢复光标与主屏幕。
-function Exit-OmAltScreen {
-    [Console]::Out.Write("`e[?25h`e[?1049l")
-}
-
 # 保持选中会话在视口内，并夹住滚动范围。
 function Update-OmScroll {
     param(
@@ -1320,7 +1270,7 @@ function Read-OmKeys {
 
     while ([Console]::KeyAvailable) {
         $key = [Console]::ReadKey($true)
-        $isCtrlC = ($key.Key -eq 'C') -and (($key.Modifiers -band [ConsoleModifiers]::Control) -ne 0)
+        $isCtrlC = Test-ToolkitCtrlCKey -Key $key
         if ($isCtrlC) { return $true }
 
         $keyName = [string]$key.Key
@@ -1406,7 +1356,7 @@ function Invoke-OmTui {
         Write-ToolkitMessage -Kind Error -Text '未找到 orca 命令，请先安装并打开 Orca'
         exit 1
     }
-    if (-not (Test-OmConsoleEnvironment)) {
+    if (-not (Test-ToolkitTuiConsole)) {
         Write-ToolkitMessage -Kind Error -Text 'om 需要在支持 ANSI 的交互式终端中运行'
         exit 1
     }
@@ -1432,15 +1382,15 @@ function Invoke-OmTui {
     $lastViewKey = $null
 
     try {
-        Enter-OmAltScreen
+        Enter-ToolkitAltScreen
         $entered = $true
         [Console]::TreatControlCAsInput = $true
-        [Console]::Out.Write("`e[H`e[2J")
+        Clear-ToolkitScreen
 
         while (-not $quit) {
             $width = [Console]::WindowWidth
             $height = [Console]::WindowHeight
-            $view = Get-OmViewSize -WindowWidth $width -WindowHeight $height -Full:$state.FullScreen
+            $view = Get-ToolkitTuiViewSize -WindowWidth $width -WindowHeight $height -Full:$state.FullScreen -DefaultWidth 100 -DefaultHeight 40 -MinWidth 70 -MinHeight 20
             $state.ViewHeight = (Get-OmLayout -View $view -State $state).TreeHeight
 
             $now = Get-Date
@@ -1485,7 +1435,7 @@ function Invoke-OmTui {
             # 按键可能切换全屏或窗口尺寸已变化，重新计算视口与树高度。
             $width = [Console]::WindowWidth
             $height = [Console]::WindowHeight
-            $view = Get-OmViewSize -WindowWidth $width -WindowHeight $height -Full:$state.FullScreen
+            $view = Get-ToolkitTuiViewSize -WindowWidth $width -WindowHeight $height -Full:$state.FullScreen -DefaultWidth 100 -DefaultHeight 40 -MinWidth 70 -MinHeight 20
             $previousViewHeight = $state.ViewHeight
             $state.ViewHeight = (Get-OmLayout -View $view -State $state).TreeHeight
             if ($model -and $state.ViewHeight -ne $previousViewHeight) {
@@ -1497,19 +1447,16 @@ function Invoke-OmTui {
             if ($shouldRender) {
                 if ($view.TooSmall) {
                     $message = "请将窗口调整为至少 $($view.MinWidth)×$($view.MinHeight)（当前 ${width}×${height}）"
-                    [Console]::Out.Write("`e[H`e[2J")
+                    Clear-ToolkitScreen
                     [Console]::Out.Write((Format-ToolkitDisplayText -Text $message -Width ([math]::Max(1, $width)) -Align Center -Truncate))
                 } elseif ($model) {
                     $frame = Render-OmFrame -Model $model -State $state -Width $view.Width -Height $view.Height
-                    if ($viewKey -ne $lastViewKey) { [Console]::Out.Write("`e[H`e[2J") }
-                    $out = "`e[H"
-                    $frameLines = $frame -split "`n"
-                    $out += (($frameLines | ForEach-Object { $_ + "`e[K" }) -join "`n")
-                    [Console]::Out.Write($out)
+                    if ($viewKey -ne $lastViewKey) { Clear-ToolkitScreen }
+                    Write-ToolkitScreenFrame -Text $frame
                 } else {
                     $message = '正在连接 Orca…'
                     if ($state.ErrorText) { $message = (Format-OmErrorText -Text $state.ErrorText) + ' · 正在重试…' }
-                    [Console]::Out.Write("`e[H`e[2J")
+                    Clear-ToolkitScreen
                     [Console]::Out.Write((Format-ToolkitDisplayText -Text $message -Width ([math]::Max(1, $width)) -Align Center -Truncate))
                 }
                 $state.NeedsRedraw = $false
@@ -1528,7 +1475,7 @@ function Invoke-OmTui {
         }
         try { [Console]::TreatControlCAsInput = $false } catch { $null = $_ }
         if ($entered) {
-            try { Exit-OmAltScreen } catch { $null = $_ }
+            try { Exit-ToolkitAltScreen } catch { $null = $_ }
         }
         if ($model) {
             Write-OmExitSnapshot -Model $model
