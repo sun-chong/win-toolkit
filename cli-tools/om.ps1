@@ -40,7 +40,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 1.0.1
+    Version: 1.0.2
 #>
 
 param(
@@ -977,7 +977,7 @@ function Get-OmLayout {
     }
 }
 
-# 头部：标题、时钟、刷新倒计时、汇总芯片与错误条。
+# 头部：标题、上次刷新时间、汇总芯片与错误条。
 function Get-OmHeaderLines {
     param(
         $Model,
@@ -986,13 +986,11 @@ function Get-OmHeaderLines {
     )
 
     $lines = [System.Collections.Generic.List[string]]::new()
-    $now = Get-Date
-    $seconds = if ($State.NextRefreshAt) {
-        [math]::Max(0, [int][math]::Ceiling(([datetime]$State.NextRefreshAt - $now).TotalSeconds))
-    } else { 0 }
+    # 右上角固定显示上次刷新时间，不再做每秒倒计时
+    $refreshTime = if ($State.LastSuccessAt) { ([datetime]$State.LastSuccessAt).ToString('HH:mm') } else { '--:--' }
 
     $left = 'Orca 会话监视'
-    $right = $now.ToString('HH:mm:ss') + " · $seconds 秒后刷新"
+    $right = 'Refreshed at ' + $refreshTime
     $pad = [math]::Max(1, $Width - (Get-DisplayWidth $left) - (Get-DisplayWidth $right))
     $titleLine = New-OmLine
     Add-OmSegment -Line $titleLine -Text $left -Color $script:OmPalette.White -Bold
@@ -1378,7 +1376,6 @@ function Invoke-OmTui {
     $entered = $false
     $quit = $false
     $fatal = $null
-    $lastRenderAt = [datetime]::MinValue
     $lastViewKey = $null
 
     try {
@@ -1443,7 +1440,7 @@ function Invoke-OmTui {
             }
 
             $viewKey = ('{0}x{1}:{2}' -f $width, $height, $state.FullScreen)
-            $shouldRender = $state.NeedsRedraw -or ($viewKey -ne $lastViewKey) -or (($now - $lastRenderAt).TotalSeconds -ge 1)
+            $shouldRender = $state.NeedsRedraw -or ($viewKey -ne $lastViewKey)
             if ($shouldRender) {
                 if ($view.TooSmall) {
                     $message = "请将窗口调整为至少 $($view.MinWidth)×$($view.MinHeight)（当前 ${width}×${height}）"
@@ -1460,7 +1457,6 @@ function Invoke-OmTui {
                     [Console]::Out.Write((Format-ToolkitDisplayText -Text $message -Width ([math]::Max(1, $width)) -Align Center -Truncate))
                 }
                 $state.NeedsRedraw = $false
-                $lastRenderAt = $now
                 $lastViewKey = $viewKey
             }
 
