@@ -6,6 +6,7 @@
     从 magpie 的 usage.jsonl 读取当天请求日志，统计 Token 总量、按小时趋势曲线与
     各供应商用量，以彩色面积图直接打印到当前终端。
     Token 口径为 in + out + cache_read + cache_write，与 magpie 用量口径一致。
+    汇总行下方以「token汇总」一行列出输入、输出、缓存明细，单位同 magpie 桌面端（B / M / K）。
     统计完成后默认询问是否打开 magpie 桌面应用；指定 -NoOpen 时跳过询问，直接结束。
 
 .PARAMETER NoOpen
@@ -26,7 +27,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.1.0
+    Version: 1.2.0
 #>
 
 param(
@@ -53,6 +54,7 @@ $helpSections = @(
         '从 magpie 的 usage.jsonl 读取当天请求日志，统计 Token 总量、按小时趋势曲线'
         '与各供应商用量，以彩色面积图直接打印到当前终端。'
         'Token 口径为 in + out + cache_read + cache_write。'
+        '汇总行下方列出输入、输出、缓存明细，单位同 magpie 桌面端（B / M / K）。'
     ) }
     @{ Title = '使用方式'; Lines = @(
         '直接运行脚本查看今日消耗；默认询问是否打开 magpie，-NoOpen 时跳过询问'
@@ -89,6 +91,17 @@ function Format-TokenAmount {
     if ($Value -ge 1e8) { return ('{0:F2}亿' -f ($Value / 1e8)) }
     if ($Value -ge 1e7) { return ('{0:F2}千万' -f ($Value / 1e7)) }
     return ('{0:F2}百万' -f ($Value / 1e6))
+}
+
+# Token 数量换算为 magpie 桌面端单位：B / M / K（对齐前端 fmtN）。
+function Format-TokenUnit {
+    param([double]$Value)
+    if ($Value -ge 1e9) { return ('{0:F2}B' -f ($Value / 1e9)) }
+    if ($Value -ge 1e7) { return ('{0:F0}M' -f [math]::Round($Value / 1e6, [System.MidpointRounding]::AwayFromZero)) }
+    if ($Value -ge 1e6) { return ('{0:F1}M' -f ($Value / 1e6)) }
+    if ($Value -ge 1e5) { return ('{0:F0}K' -f [math]::Round($Value / 1e3, [System.MidpointRounding]::AwayFromZero)) }
+    if ($Value -ge 1e3) { return ('{0:F1}K' -f ($Value / 1e3)) }
+    return [string][long]$Value
 }
 
 # 用 Braille 2×4 点阵渲染按小时数值的静态面积图，每个值横向占 ColumnsPerValue 个字符列。
@@ -196,6 +209,9 @@ function Get-MptkUsage {
     $today = [datetime]::Today
     $total = 0.0
     $requests = 0
+    $inputTokens = 0.0
+    $outputTokens = 0.0
+    $cacheTokens = 0.0
     $cacheRead = 0.0
     $cacheBasis = 0.0
 
@@ -236,6 +252,9 @@ function Get-MptkUsage {
                 $rowTotal = $inTokens + $outTokens + $readTokens + $writeTokens
                 $total += $rowTotal
                 $requests++
+                $inputTokens += $inTokens
+                $outputTokens += $outTokens
+                $cacheTokens += $readTokens + $writeTokens
                 $cacheRead += $readTokens
                 $cacheBasis += $inTokens + $readTokens + $writeTokens
                 $hourly[$local.Hour] += $rowTotal
@@ -265,6 +284,9 @@ function Get-MptkUsage {
     return [pscustomobject]@{
         total      = [long]$total
         requests   = [int]$requests
+        input      = [long]$inputTokens
+        output     = [long]$outputTokens
+        cache      = [long]$cacheTokens
         cacheRead  = [long]$cacheRead
         cacheBasis = [long]$cacheBasis
         hourly     = $hourly
@@ -284,7 +306,7 @@ try {
 
     Write-Host ''
     $nowText = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Write-Host (' ' + (Format-ToolkitAnsi -Text '今日 Token 消耗' -HexColor $ValueColor) + (Format-ToolkitAnsi -Text " · $nowText" -HexColor $MutedColor))
+    Write-Host (' ' + (Format-ToolkitAnsi -Text '今日 token 消耗' -HexColor $ValueColor) + (Format-ToolkitAnsi -Text " · $nowText" -HexColor $MutedColor))
 
     if ($data.total -le 0) {
         Write-ToolkitMessage -Kind Warning -Text '今日暂无 Token 消耗记录'
@@ -298,6 +320,11 @@ try {
         '    请求数  ' + (Format-ToolkitAnsi -Text ([string]$data.requests) -HexColor $ValueColor) +
         '    缓存命中率  ' + (Format-ToolkitAnsi -Text ('{0:F1}%' -f $hitRate) -HexColor $ValueColor)
     Write-Host $summary
+    $breakdown = ' ' + (Format-ToolkitAnsi -Text 'token汇总：' -HexColor $MutedColor) +
+        '输入 ' + (Format-ToolkitAnsi -Text (Format-TokenUnit -Value $data.input) -HexColor $TokenColor) +
+        ' · 输出 ' + (Format-ToolkitAnsi -Text (Format-TokenUnit -Value $data.output) -HexColor $TokenColor) +
+        ' · 缓存 ' + (Format-ToolkitAnsi -Text (Format-TokenUnit -Value $data.cache) -HexColor $TokenColor)
+    Write-Host $breakdown
     Write-Host ''
 
     # 面积图
