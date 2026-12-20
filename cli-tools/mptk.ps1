@@ -27,7 +27,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.2.0
+    Version: 1.2.1
 #>
 
 param(
@@ -217,63 +217,96 @@ function Get-MptkUsage {
 
     if (Test-Path -LiteralPath $UsagePath) {
         $providerNames = Get-MptkProviderNames -ProvidersPath $ProvidersPath
+        # 时间戳可能带时区偏移，粗筛覆盖前后一天，最终仍按本地日期精确判断
+        $dateFilters = @(
+            $today.AddDays(-1).ToString('yyyy-MM-dd')
+            $today.ToString('yyyy-MM-dd')
+            $today.AddDays(1).ToString('yyyy-MM-dd')
+        )
 
-        # 共享读取：magpie 可能正在追加写入，不能独占打开
-        $stream = $null
-        $reader = $null
-        try {
-            $stream = [System.IO.FileStream]::new(
-                $UsagePath,
-                [System.IO.FileMode]::Open,
-                [System.IO.FileAccess]::Read,
-                [System.IO.FileShare]::ReadWrite)
-            $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8)
-            while ($null -ne ($line = $reader.ReadLine())) {
-                if (-not $line.Trim()) { continue }
-                $row = try { $line | ConvertFrom-Json } catch { $null }
-                if ($null -eq $row) { continue }
-                # 健康探测与模型列表请求不计入用量与请求数
-                if ([string]$row.source -eq 'probe' -or [string]$row.kind -eq 'model_list') { continue }
-
-                $local = try {
-                    [datetimeoffset]::Parse(
-                        [string]$row.t,
-                        [System.Globalization.CultureInfo]::InvariantCulture,
-                        [System.Globalization.DateTimeStyles]::None).LocalDateTime
-                }
-                catch { $null }
-                if ($null -eq $local -or $local.Date -ne $today) { continue }
-
-                $inTokens = Get-MptkRowToken -Row $row -Name 'in'
-                $outTokens = Get-MptkRowToken -Row $row -Name 'out'
-                $readTokens = Get-MptkRowToken -Row $row -Name 'cache_read'
-                $writeTokens = Get-MptkRowToken -Row $row -Name 'cache_write'
-
-                $rowTotal = $inTokens + $outTokens + $readTokens + $writeTokens
-                $total += $rowTotal
-                $requests++
-                $inputTokens += $inTokens
-                $outputTokens += $outTokens
-                $cacheTokens += $readTokens + $writeTokens
-                $cacheRead += $readTokens
-                $cacheBasis += $inTokens + $readTokens + $writeTokens
-                $hourly[$local.Hour] += $rowTotal
-
-                $providerId = [string]$row.provider
-                if (-not $providerId) { $providerId = [string]$row.host }
-                $name = if ($providerNames.ContainsKey($providerId)) { $providerNames[$providerId] } else { $providerId }
-                if (-not $name) { $name = '未知供应商' }
-                $providerTotals[$name] += $rowTotal
+        # 读取当前用量文件与轮转归档：magpie 达到大小阈值后会把旧日志压缩进 usage-archive，
+        # 当天较早时段的记录可能在归档中，只读 usage.jsonl 会漏统计。
+        $sources = [System.Collections.Generic.List[string]]::new()
+        $sources.Add($UsagePath)
+        $archiveDir = Join-Path (Split-Path -Parent $UsagePath) 'usage-archive'
+        if (Test-Path -LiteralPath $archiveDir) {
+            foreach ($archive in @(Get-ChildItem -LiteralPath $archiveDir -Filter 'usage-*.jsonl.gz' -File | Sort-Object Name)) {
+                $sources.Add($archive.FullName)
             }
         }
-        catch [System.IO.IOException] {
-            throw "无法读取 magpie 用量文件：$UsagePath — $($_.Exception.Message)"
-        }
-        catch [System.UnauthorizedAccessException] {
-            throw "无权读取 magpie 用量文件：$UsagePath — $($_.Exception.Message)"
-        }
-        finally {
-            if ($reader) { $reader.Dispose() } elseif ($stream) { $stream.Dispose() }
+
+        foreach ($sourcePath in $sources) {
+            # 共享读取：magpie 可能正在追加写入，不能独占打开
+            $stream = $null
+            $gzip = $null
+            $reader = $null
+            try {
+                $stream = [System.IO.FileStream]::new(
+                    $sourcePath,
+                    [System.IO.FileMode]::Open,
+                    [System.IO.FileAccess]::Read,
+                    [System.IO.FileShare]::ReadWrite)
+                $readStream = $stream
+                if ($sourcePath.EndsWith('.gz', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $gzip = [System.IO.Compression.GZipStream]::new($stream, [System.IO.Compression.CompressionMode]::Decompress)
+                    $readStream = $gzip
+                }
+                $reader = [System.IO.StreamReader]::new($readStream, [System.Text.Encoding]::UTF8)
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if (-not $line.Trim()) { continue }
+                    # 先按日期文本粗筛，避免解析归档里其他日期的行
+                    $dateHit = $false
+                    foreach ($dateText in $dateFilters) {
+                        if ($line.IndexOf($dateText, [System.StringComparison]::Ordinal) -ge 0) { $dateHit = $true; break }
+                    }
+                    if (-not $dateHit) { continue }
+                    $row = try { $line | ConvertFrom-Json } catch { $null }
+                    if ($null -eq $row) { continue }
+                    # 健康探测与模型列表请求不计入用量与请求数
+                    if ([string]$row.source -eq 'probe' -or [string]$row.kind -eq 'model_list') { continue }
+
+                    $local = try {
+                        [datetimeoffset]::Parse(
+                            [string]$row.t,
+                            [System.Globalization.CultureInfo]::InvariantCulture,
+                            [System.Globalization.DateTimeStyles]::None).LocalDateTime
+                    }
+                    catch { $null }
+                    if ($null -eq $local -or $local.Date -ne $today) { continue }
+
+                    $inTokens = Get-MptkRowToken -Row $row -Name 'in'
+                    $outTokens = Get-MptkRowToken -Row $row -Name 'out'
+                    $readTokens = Get-MptkRowToken -Row $row -Name 'cache_read'
+                    $writeTokens = Get-MptkRowToken -Row $row -Name 'cache_write'
+
+                    $rowTotal = $inTokens + $outTokens + $readTokens + $writeTokens
+                    $total += $rowTotal
+                    $requests++
+                    $inputTokens += $inTokens
+                    $outputTokens += $outTokens
+                    $cacheTokens += $readTokens + $writeTokens
+                    $cacheRead += $readTokens
+                    $cacheBasis += $inTokens + $readTokens + $writeTokens
+                    $hourly[$local.Hour] += $rowTotal
+
+                    $providerId = [string]$row.provider
+                    if (-not $providerId) { $providerId = [string]$row.host }
+                    $name = if ($providerNames.ContainsKey($providerId)) { $providerNames[$providerId] } else { $providerId }
+                    if (-not $name) { $name = '未知供应商' }
+                    $providerTotals[$name] += $rowTotal
+                }
+            }
+            catch [System.IO.IOException] {
+                throw "无法读取 magpie 用量文件：$sourcePath — $($_.Exception.Message)"
+            }
+            catch [System.UnauthorizedAccessException] {
+                throw "无权读取 magpie 用量文件：$sourcePath — $($_.Exception.Message)"
+            }
+            finally {
+                if ($reader) { $reader.Dispose() }
+                elseif ($gzip) { $gzip.Dispose() }
+                elseif ($stream) { $stream.Dispose() }
+            }
         }
     }
 
