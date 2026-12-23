@@ -47,7 +47,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.9.0
+    Version: 1.9.1
 #>
 
 param(
@@ -207,13 +207,45 @@ function Get-AgentSkillsDir {
     return ".$Agent/skills"
 }
 
+function Test-SkillCopyMatchesSource {
+    <#
+    .SYNOPSIS
+        判断实体目录是否为源 skill 的副本或半成品
+    .DESCRIPTION
+        目录为空、或目录内每一项都能在源目录找到同路径且内容一致的对应项时返回 $true。
+        用于识别 npx 复制留下的完整副本或被超时中断的半成品（如缺 SKILL.md）；
+        含源目录没有的文件、内容被改动或内含重解析点时返回 $false，避免误删用户数据。
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$SourcePath
+    )
+
+    $destRoot = [System.IO.Path]::GetFullPath($Path)
+    $sourceRoot = [System.IO.Path]::GetFullPath($SourcePath)
+
+    foreach ($item in Get-ChildItem -LiteralPath $destRoot -Recurse -Force) {
+        if ($item.LinkType) { return $false }
+        $relative = [System.IO.Path]::GetRelativePath($destRoot, $item.FullName)
+        $sourceItem = Join-Path $sourceRoot $relative
+        if ($item.PSIsContainer) {
+            if (-not (Test-Path -LiteralPath $sourceItem -PathType Container)) { return $false }
+        } else {
+            if (-not (Test-Path -LiteralPath $sourceItem -PathType Leaf)) { return $false }
+            if ((Get-FileHash -LiteralPath $item.FullName).Hash -ne (Get-FileHash -LiteralPath $sourceItem).Hash) { return $false }
+        }
+    }
+    return $true
+}
+
 function New-SafeJunction {
     <#
     .SYNOPSIS
         创建目录联接；目标已存在时先安全清理
     .DESCRIPTION
         已存在的链接只删除链接本身（不触碰目标内容）；
-        已存在的实体目录视为异常状态，直接抛错阻断，不备份也不覆盖。
+        已存在的实体目录若确认是源 skill 的副本或半成品（npx 复制残留）则清理后重建联接，
+        否则视为异常状态，直接抛错阻断，不备份也不覆盖。
     #>
     param(
         [Parameter(Mandatory = $true)][string]$LinkPath,
@@ -230,9 +262,12 @@ function New-SafeJunction {
         if ($existing.LinkType -in @("Junction", "SymbolicLink")) {
             # 只删除重解析点本身；用 .NET 而非 Remove-Item -Recurse，后者会连带删除目标内容
             [System.IO.Directory]::Delete($LinkPath, $false)
+        } elseif ($existing.PSIsContainer -and (Test-SkillCopyMatchesSource -Path $LinkPath -SourcePath $TargetPath)) {
+            # 源 skill 的副本或 npx 超时残留的半成品：内容与源一致才允许清理
+            Write-LogLine "清理已有副本并重建联接：$LinkPath" -Color DarkGray -Indent 6
+            [System.IO.Directory]::Delete($LinkPath, $true)
         } else {
-            # 实体目录说明该 skill 已由 npx 等方式安装过，覆盖会丢失原始副本；
-            # 直接阻断并交由人工确认，禁止自动备份或删除
+            # 含源目录以外的内容或已被改动，覆盖会丢失用户数据；直接阻断并交由人工确认
             throw "目标已存在且不是目录联接，拒绝覆盖：$LinkPath"
         }
     }
