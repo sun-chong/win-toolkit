@@ -11,7 +11,7 @@
 
     远程源走 HTTPS，而 git 与 node 都不读取 Windows 系统代理设置，
     因此运行时会经 Toolkit 公共库的代理函数探测可用代理，同时写入环境变量并传给子进程；
-    探测不到则保持直连。
+    探测不到则保持直连。同时解析 GitHub token 并传给 skills CLI，避免匿名 API 额度受限。
 
     不调用 npx skills update：add 每次都会重新解析源并重建目录，本身就是更新，
     而且 add 可以通过 -a 精确控制目标 Agent，update 不能。
@@ -47,7 +47,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.8.2
+    Version: 1.9.0
 #>
 
 param(
@@ -86,6 +86,8 @@ $script:AgentSkillsDir = @{
 
 # 本次运行探测到的可用代理，预检与 npx 阶段的子进程都要显式继承
 $script:ProxyUrl = $null
+# 本次运行解析到的 GitHub token，作为 GITHUB_TOKEN 传给 skills CLI
+$script:GitHubToken = $null
 
 function Write-LogLine {
     <#
@@ -350,6 +352,9 @@ function Invoke-SkillTask {
             $childEnvironment['http_proxy'] = $script:ProxyUrl
             $childEnvironment['https_proxy'] = $script:ProxyUrl
         }
+        if ($script:GitHubToken) {
+            $childEnvironment['GITHUB_TOKEN'] = $script:GitHubToken
+        }
 
         $lastResult = Invoke-ChildProcess -Command $Task.CommandLine -WorkingDirectory $Task.WorkingDirectory `
             -Environment $childEnvironment `
@@ -538,12 +543,20 @@ Write-LogLine "日志: $logFile"
 Write-LogLine "任务: $($tasks.Count) 项，默认超时 ${timeoutSeconds} 秒（逐源可覆盖），重试 $retries 次，间隔 ${taskDelay} 秒"
 Write-LogLine "时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 
-# 远程源走 HTTPS，git 与 node 都不认系统代理，先注入环境变量供子进程继承
-$script:ProxyUrl = Set-ProxyEnvironment
-if ($script:ProxyUrl) {
+ # 远程源走 HTTPS，git 与 node 都不认系统代理，先注入环境变量供子进程继承
+ $script:ProxyUrl = Set-ProxyEnvironment
+ if ($script:ProxyUrl) {
     Write-LogLine "代理: $($script:ProxyUrl)"
-} else {
+ } else {
     Write-LogLine "代理: 未检测到可用代理，HTTPS 源将直连" -Color Yellow
+ }
+
+# GitHub API 认证：skills CLI 读取 GITHUB_TOKEN，避免匿名额度受共享出口 IP 影响
+$script:GitHubToken = Get-GitHubAuthToken
+if ($script:GitHubToken) {
+    Write-LogLine "GitHub API: 已使用认证 token"
+} else {
+    Write-LogLine "GitHub API: 未检测到 token，按匿名限额执行" -Color Yellow
 }
 
 # 执行前预检每个源：目录不存在或网址不可达时立刻报错，不等到 npx 阶段才卡住

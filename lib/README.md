@@ -22,7 +22,7 @@
 | `Log.ps1` | 共享按天日志文件写入 |
 | `VsCode.ps1` | VS Code 最近打开目录读取 |
 | `Admin.ps1` | 管理员身份检测、UAC 提权重启 |
-| `Environment.ps1` | 环境变量与 PATH 维护、目录变量转换、JDK/SQLcl 路径探测 |
+| `Environment.ps1` | 环境变量与 PATH 维护、目录变量转换、GitHub token 解析、JDK/SQLcl 路径探测 |
 | `Tui.ps1` | 终端 TUI 环境检测、备用屏进出、清屏与整帧输出、视口计算、Ctrl+C 识别 |
 | `bin/` | 以独立进程方式调用的入口 |
 

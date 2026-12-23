@@ -20,6 +20,7 @@
     失败时额外显示子进程 stderr 的首条非空行（截断 200 字符），成功时保持静默。
     联网操作前自动探测可用代理并写入 http_proxy / https_proxy——git、node、npm
     都不读 Windows 系统代理设置，缺失这两个变量时会绕过代理直连。
+    同时解析 GitHub token 并注入 GITHUB_TOKEN，避免匿名 API 额度被共享出口 IP 耗尽。
 
     本文件是通用引擎，具体更新清单由每台机器自己的 update-all.config.jsonc（或 .json）提供；
     该文件不入库，模板见同目录 update-all.config.jsonc.example。
@@ -43,7 +44,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 2.1.0
+    Version: 2.2.0
 #>
 
 param(
@@ -370,6 +371,16 @@ else {
 
 $env:npm_config_fetch_timeout = '30000'
 $env:npm_config_fetch_retries = '1'
+
+# GitHub API 认证：bun upgrade 等工具读取 GITHUB_TOKEN，避免匿名额度受共享出口 IP 影响
+$githubToken = Get-GitHubAuthToken
+if ($githubToken) {
+    $env:GITHUB_TOKEN = $githubToken
+    Write-ToolkitMessage -Color DarkGray -Text 'GitHub API：已使用认证 token'
+}
+else {
+    Write-ToolkitMessage -Color DarkGray -Text '提示：未检测到 GitHub token，API 请求按匿名限额执行'
+}
 
 Write-ToolkitMessage -Color DarkGray -Text "配置：$ConfigPath（默认超时 $configTimeout 秒，阶段可单独覆盖）"
 

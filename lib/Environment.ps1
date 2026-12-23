@@ -218,6 +218,56 @@ function Send-ToolkitEnvironmentChange {
     }
 }
 
+function Get-GitHubAuthToken {
+    <#
+    .SYNOPSIS
+        获取用于 GitHub API 认证的 token
+    .DESCRIPTION
+        按 GITHUB_TOKEN、GH_TOKEN、GITHUB_ACCESS_TOKEN 的顺序读取当前进程环境变量；
+        都未设置时调用已登录的 gh CLI 获取。取不到时返回 $null，不抛出异常，
+        调用方可以保持匿名请求行为。返回值只包含 token 本身，不输出也不写入日志。
+    .PARAMETER TimeoutSeconds
+        调用 gh auth token 的超时秒数，默认 10 秒
+    .EXAMPLE
+        $token = Get-GitHubAuthToken
+        获取可用 token；未配置且 gh 未登录时返回 $null
+    .OUTPUTS
+        System.String，或 $null
+    .NOTES
+        Author: SUNC
+        Version: 1.0.0
+    #>
+    [CmdletBinding()]
+    param(
+        [ValidateRange(1, 60)]
+        [int]$TimeoutSeconds = 10
+    )
+
+    foreach ($name in @('GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_ACCESS_TOKEN')) {
+        $value = [System.Environment]::GetEnvironmentVariable($name)
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            return $value.Trim()
+        }
+    }
+
+    if (-not (Test-ExternalCommand -Name 'gh')) {
+        return $null
+    }
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $result = Invoke-ChildProcess -Command 'gh auth token' -TimeoutSeconds $TimeoutSeconds -OnOutput {
+        param($Line, $Stream)
+        if ($Stream -eq 'Output' -and -not [string]::IsNullOrWhiteSpace($Line)) {
+            $lines.Add($Line.Trim())
+        }
+    }.GetNewClosure()
+
+    if ($result.ExitCode -eq 0 -and $lines.Count -gt 0) {
+        return $lines[0]
+    }
+    return $null
+}
+
 function Get-ToolkitJdkHome {
     <#
     .SYNOPSIS
