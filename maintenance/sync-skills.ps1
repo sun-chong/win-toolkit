@@ -4,10 +4,13 @@
 
 .DESCRIPTION
     读取 sync-skills.config.jsonc，把配置中的每个源转换为一条 npx skills add 命令执行。
-    每条命令带超时、失败重试、日志落盘；本地源在 npx 失败时可降级为目录联接（Junction）。
+    每条命令带超时、日志落盘；本地源在 npx 最终失败时可降级为目录联接（Junction）。
 
     执行前会预检每个源：本地目录不存在、或远程仓库无法访问时直接报错并跳过该项，
     最终在汇总里列出，不会等到 npx 阶段才卡住。
+
+    任务超时或失败后不立即重试：全部任务跑完后对失败项补装（轮数由 retries 控制），
+    补装与降级前先确认上一轮进程已退出；补装仍失败的本地源才做 Junction 降级。
 
     远程源走 HTTPS，而 git 与 node 都不读取 Windows 系统代理设置，
     因此运行时会经 Toolkit 公共库的代理函数探测可用代理，同时写入环境变量并传给子进程；
@@ -47,7 +50,7 @@
 
 .NOTES
     Author: SUNC
-    Version: 1.9.1
+    Version: 1.10.1
 #>
 
 param(
@@ -352,74 +355,86 @@ function Invoke-JunctionFallback {
     return [PSCustomObject]@{ Success = $true; Message = "" }
 }
 
+function Complete-FailedSkillTask {
+    <#
+    .SYNOPSIS
+        对最终失败的本地源任务执行 Junction 降级并回写结果
+    .DESCRIPTION
+        先确认上一轮子进程已退出（未确认则补杀，仍不退则跳过降级并保留失败），
+        再对本地源做 Junction 降级；远程源保持失败。
+    #>
+    param([Parameter(Mandatory = $true)]$Result)
+
+    if (-not $Result.ProcessExited) {
+        $exited = Stop-ToolkitProcessTree -ProcessId $Result.ProcessId -StartTime $Result.ProcessStartTime -WaitSeconds 5
+        if (-not $exited) {
+            Write-LogLine "✗ 残留进程未确认退出（PID $($Result.ProcessId)），跳过降级处理" -Color Red -Indent 4
+            $Result.Message = if ($Result.Message) { "$($Result.Message)；残留进程未确认退出（PID $($Result.ProcessId)）" } else { "残留进程未确认退出（PID $($Result.ProcessId)）" }
+            return
+        }
+        $Result.ProcessExited = $true
+    }
+
+    $task = $Result.Task
+    if ($task.IsRemote) { return }
+
+    $fallback = Invoke-JunctionFallback -Task $task
+    if ($fallback.Success) {
+        Write-LogLine "✓ Junction 降级完成：$($task.ProjectName) / $($task.Source)" -Color Yellow -Indent 4
+        $Result.Status = "fallback"
+        $Result.Success = $true
+    } else {
+        Write-LogLine "✗ Junction 降级失败：$($fallback.Message)" -Color Red -Indent 4
+        $Result.Message = if ($Result.Message) { "$($Result.Message)；Junction 降级失败：$($fallback.Message)" } else { "Junction 降级失败：$($fallback.Message)" }
+    }
+}
+
 function Invoke-SkillTask {
     <#
     .SYNOPSIS
-        执行单个分发任务：超时、重试、本地降级
+        执行单个分发任务（单次尝试，不重试、不降级）
     #>
     param(
         [Parameter(Mandatory = $true)]$Task,
-        [Parameter(Mandatory = $true)][int]$Retries,
-        [Parameter(Mandatory = $true)][int]$RetryDelaySeconds,
         [Parameter(Mandatory = $true)][int]$Index,
-        [Parameter(Mandatory = $true)][int]$Total
+        [Parameter(Mandatory = $true)][int]$Total,
+        [string]$Label = ""
     )
 
+    $tag = if ($Label) { "[$Label $Index/$Total]" } else { "[$Index/$Total]" }
     Write-LogLine ""
-    Write-LogLine "[$Index/$Total] $($Task.ProjectName) / $($Task.Source)（超时 $($Task.TimeoutSeconds) 秒）" -Color Cyan
+    Write-LogLine "$tag $($Task.ProjectName) / $($Task.Source)（超时 $($Task.TimeoutSeconds) 秒）" -Color Cyan
     Write-LogLine "    $($Task.CommandLine)"
 
-    $attempt = 0
-    $lastResult = $null
-
-    while ($attempt -le $Retries) {
-        $attempt++
-        if ($attempt -gt 1) {
-            Write-LogLine "第 $attempt 次尝试（等待 ${RetryDelaySeconds} 秒）..." -Color Yellow -Indent 4
-            Start-Sleep -Seconds $RetryDelaySeconds
-        }
-
-        $childEnvironment = @{
-            npm_config_fetch_timeout = '30000'
-            npm_config_fetch_retries = '1'
-        }
-        if ($script:ProxyUrl) {
-            $childEnvironment['http_proxy'] = $script:ProxyUrl
-            $childEnvironment['https_proxy'] = $script:ProxyUrl
-        }
-        if ($script:GitHubToken) {
-            $childEnvironment['GITHUB_TOKEN'] = $script:GitHubToken
-        }
-
-        $lastResult = Invoke-ChildProcess -Command $Task.CommandLine -WorkingDirectory $Task.WorkingDirectory `
-            -Environment $childEnvironment `
-            -OnOutput {
-                param($line, $stream)
-                $color = if ($stream -eq 'Error') { 'DarkYellow' } else { 'DarkGray' }
-                Write-LogLine $line -Color $color -Indent 6
-            } `
-            -HeartbeatSeconds 15 -TimeoutSeconds $Task.TimeoutSeconds
-
-        if ($lastResult.ExitCode -eq 0) {
-            Write-LogLine "✓ 成功（$($lastResult.ElapsedSeconds) 秒）" -Color Green -Indent 4
-            return New-TaskResult -Task $Task -Status "ok" -Message ""
-        }
-
-        $reason = if ($lastResult.TimedOut) { "超时（$($Task.TimeoutSeconds) 秒）" } else { "退出码 $($lastResult.ExitCode)" }
-        Write-LogLine "✗ 失败：$reason" -Color Red -Indent 4
+    $childEnvironment = @{
+        npm_config_fetch_timeout = '30000'
+        npm_config_fetch_retries = '1'
+    }
+    if ($script:ProxyUrl) {
+        $childEnvironment['http_proxy'] = $script:ProxyUrl
+        $childEnvironment['https_proxy'] = $script:ProxyUrl
+    }
+    if ($script:GitHubToken) {
+        $childEnvironment['GITHUB_TOKEN'] = $script:GitHubToken
     }
 
-    # 仅本地源可以降级：远程源没有可链接的本地目录
-    if (-not $Task.IsRemote) {
-        $fallback = Invoke-JunctionFallback -Task $Task
-        if ($fallback.Success) {
-            Write-LogLine "✓ Junction 降级完成" -Color Yellow -Indent 4
-            return New-TaskResult -Task $Task -Status "fallback" -Message ""
-        }
-        return New-TaskResult -Task $Task -Status "fail" -Message "npx 失败且 Junction 降级失败：$($fallback.Message)"
+    $lastResult = Invoke-ChildProcess -Command $Task.CommandLine -WorkingDirectory $Task.WorkingDirectory `
+        -Environment $childEnvironment `
+        -OnOutput {
+            param($line, $stream)
+            $color = if ($stream -eq 'Error') { 'DarkYellow' } else { 'DarkGray' }
+            Write-LogLine $line -Color $color -Indent 6
+        } `
+        -HeartbeatSeconds 15 -TimeoutSeconds $Task.TimeoutSeconds
+
+    if ($lastResult.ExitCode -eq 0) {
+        Write-LogLine "✓ 成功（$($lastResult.ElapsedSeconds) 秒）" -Color Green -Indent 4
+        return New-TaskResult -Task $Task -Status "ok" -Message ""
     }
 
-    return New-TaskResult -Task $Task -Status "fail" -Message "npx 失败"
+    $reason = if ($lastResult.TimedOut) { "超时（$($Task.TimeoutSeconds) 秒）" } else { "退出码 $($lastResult.ExitCode)" }
+    Write-LogLine "✗ 失败：$reason" -Color Red -Indent 4
+    return New-TaskResult -Task $Task -Status "fail" -Message $reason -ProcessId $lastResult.ProcessId -ProcessStartTime $lastResult.ProcessStartTime -ProcessExited $lastResult.ProcessExited
 }
 
 function New-TaskResult {
@@ -430,15 +445,22 @@ function New-TaskResult {
     param(
         [Parameter(Mandatory = $true)]$Task,
         [Parameter(Mandatory = $true)][string]$Status,
-        [string]$Message = ""
+        [string]$Message = "",
+        [int]$ProcessId = 0,
+        $ProcessStartTime = $null,
+        [bool]$ProcessExited = $true
     )
 
     return [PSCustomObject]@{
-        ProjectName = $Task.ProjectName
-        Source      = $Task.Source
-        Status      = $Status
-        Success     = $Status -ne "fail"
-        Message     = $Message
+        ProjectName      = $Task.ProjectName
+        Source           = $Task.Source
+        Status           = $Status
+        Success          = $Status -ne "fail"
+        Message          = $Message
+        Task             = $Task
+        ProcessId        = $ProcessId
+        ProcessStartTime = $ProcessStartTime
+        ProcessExited    = $ProcessExited
     }
 }
 
@@ -550,8 +572,8 @@ try {
     exit 1
 }
 
-$timeoutSeconds = [int]($config.timeoutSeconds ?? 300)
-$retries = [int]($config.retries ?? 2)
+$timeoutSeconds = [int]($config.timeoutSeconds ?? 120)
+$retries = [int]($config.retries ?? 1)
 $retryDelay = [int]($config.retryDelaySeconds ?? 30)
 $taskDelay = [int]($config.taskDelaySeconds ?? 5)
 
@@ -575,7 +597,8 @@ Write-LogLine ""
 Write-LogLine "=== Skills 分发（Scope: $Scope）===" -Color Cyan
 Write-LogLine "配置: $ConfigPath"
 Write-LogLine "日志: $logFile"
-Write-LogLine "任务: $($tasks.Count) 项，默认超时 ${timeoutSeconds} 秒（逐源可覆盖），重试 $retries 次，间隔 ${taskDelay} 秒"
+$retryNote = if ($retries -gt 0) { "补装 $retries 轮，补装前等待 ${retryDelay} 秒" } else { "不补装" }
+Write-LogLine "任务: $($tasks.Count) 项，默认超时 ${timeoutSeconds} 秒（逐源可覆盖），$retryNote"
 Write-LogLine "时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 
  # 远程源走 HTTPS，git 与 node 都不认系统代理，先注入环境变量供子进程继承
@@ -621,9 +644,13 @@ Write-LogLine "可执行 $($runnableTasks.Count) 项，预检失败 $($preflight
 $results = [System.Collections.Generic.List[object]]::new()
 foreach ($failure in $preflightFailures) { $results.Add($failure) }
 $roundStart = Get-Date
+$pending = [System.Collections.Generic.List[object]]::new()
+$reloadedCount = 0
 
 for ($i = 0; $i -lt $runnableTasks.Count; $i++) {
-    $results.Add((Invoke-SkillTask -Task $runnableTasks[$i] -Retries $retries -RetryDelaySeconds $retryDelay -Index ($i + 1) -Total $runnableTasks.Count))
+    $result = Invoke-SkillTask -Task $runnableTasks[$i] -Index ($i + 1) -Total $runnableTasks.Count
+    $results.Add($result)
+    if (-not $result.Success) { $pending.Add($result) }
 
     # 任务间隔：留出时间让 npx / git 的临时文件与网络连接彻底释放
     if ($i -lt ($runnableTasks.Count - 1) -and $taskDelay -gt 0) {
@@ -631,6 +658,70 @@ for ($i = 0; $i -lt $runnableTasks.Count; $i++) {
         Start-Sleep -Seconds $taskDelay
     }
 }
+
+# 补装：全部任务结束后对失败项再试 retries 轮；仍失败才进入最终处理
+for ($round = 1; $round -le $retries -and $pending.Count -gt 0; $round++) {
+    if ($round -eq 1) {
+        if ($retryDelay -gt 0) {
+            Write-LogLine ""
+            Write-LogLine "等待 ${retryDelay} 秒后开始补装..." -Color DarkGray
+            Start-Sleep -Seconds $retryDelay
+        }
+    } elseif ($taskDelay -gt 0) {
+        Write-LogLine ""
+        Write-LogLine "等待 ${taskDelay} 秒后继续..." -Color DarkGray
+        Start-Sleep -Seconds $taskDelay
+    }
+
+    Write-LogLine ""
+    Write-LogLine "=== 补装失败项（第 $round 轮，共 $($pending.Count) 项）===" -Color Cyan
+
+    $nextPending = [System.Collections.Generic.List[object]]::new()
+    for ($j = 0; $j -lt $pending.Count; $j++) {
+        $prev = $pending[$j]
+        $task = $prev.Task
+        $index = $j + 1
+        $total = $pending.Count
+
+        # 上一轮进程未确认退出：先补杀等待，仍不退则跳过补装并保留失败（不做降级）
+        if (-not $prev.ProcessExited) {
+            $exited = Stop-ToolkitProcessTree -ProcessId $prev.ProcessId -StartTime $prev.ProcessStartTime -WaitSeconds 5
+            if (-not $exited) {
+                Write-LogLine ""
+                Write-LogLine "[补装 $index/$total] $($task.ProjectName) / $($task.Source)" -Color Cyan
+                Write-LogLine "✗ 跳过补装：上一轮进程未确认退出（PID $($prev.ProcessId)）" -Color Red -Indent 4
+                $prev.Message = "补装跳过：上一轮进程未确认退出（PID $($prev.ProcessId)）"
+                continue
+            }
+        }
+
+        $result = Invoke-SkillTask -Task $task -Index $index -Total $total -Label '补装'
+        if ($result.Success) {
+            $prev.Status = $result.Status
+            $prev.Success = $result.Success
+            $prev.Message = "补装成功"
+            $prev.ProcessId = $result.ProcessId
+            $prev.ProcessStartTime = $result.ProcessStartTime
+            $prev.ProcessExited = $result.ProcessExited
+            $reloadedCount++
+        } else {
+            $prev.Message = "补装失败：$($result.Message)"
+            $prev.ProcessId = $result.ProcessId
+            $prev.ProcessStartTime = $result.ProcessStartTime
+            $prev.ProcessExited = $result.ProcessExited
+            $nextPending.Add($prev)
+        }
+
+        if ($j -lt ($pending.Count - 1) -and $taskDelay -gt 0) {
+            Write-LogLine "等待 ${taskDelay} 秒后继续..." -Color DarkGray -Indent 4
+            Start-Sleep -Seconds $taskDelay
+        }
+    }
+    $pending = $nextPending
+}
+
+# 仍失败的项：先确认残留进程退出，本地源再做 Junction 降级，远程源保持失败
+foreach ($item in $pending) { Complete-FailedSkillTask -Result $item }
 
 $elapsed = [int]((Get-Date) - $roundStart).TotalSeconds
 $successCount = @($results | Where-Object { $_.Success }).Count
@@ -643,6 +734,10 @@ Write-LogLine "Skills 分发结果" -Color Cyan
 Write-LogLine "=========================================" -Color Cyan
 Write-LogLine "总计: $($results.Count) 项"
 Write-LogLine "成功: $successCount 项" -Color Green
+
+if ($reloadedCount -gt 0) {
+    Write-LogLine "其中补装成功: $reloadedCount 项" -Color Green
+}
 
 if ($fallbackItems.Count -gt 0) {
     Write-LogLine "其中 Junction 降级: $($fallbackItems.Count) 项" -Color Yellow

@@ -7,6 +7,8 @@ function Invoke-ChildProcess {
         长度限制与引号转义。TimeoutSeconds 为 0 或省略时不限时；超时后结束整棵
         进程树并返回 TimedOut = $true。
         注意：-OnOutput 在进程退出后按行触发，运行期间只有心跳实时输出。
+        返回对象还带 ProcessId（子进程 PID）、ProcessStartTime（进程启动时间）与
+        ProcessExited（进程是否已确认退出）。
     .PARAMETER Command
         交由 cmd.exe /d /c 执行的一条命令
     .PARAMETER ScriptBlock
@@ -28,7 +30,7 @@ function Invoke-ChildProcess {
         Invoke-ChildProcess -Command 'git status' -TimeoutSeconds 60
     .NOTES
         Author: SUNC
-        Version: 1.0.0
+        Version: 1.2.0
     #>
     [CmdletBinding(DefaultParameterSetName = 'Command')]
     param(
@@ -117,6 +119,7 @@ function Invoke-ChildProcess {
     }
 
     $process = $null
+    $processStartTime = $null
     $startTime = Get-Date
     $timedOut = $false
     $stdout = ''
@@ -128,6 +131,7 @@ function Invoke-ChildProcess {
         if (-not $process.Start()) {
             throw '无法启动子进程'
         }
+        try { $processStartTime = $process.StartTime } catch { $processStartTime = $null }
 
         $stdoutTask = if (-not $PassThruConsole) { $process.StandardOutput.ReadToEndAsync() } else { $null }
         $stderrTask = if (-not $PassThruConsole) { $process.StandardError.ReadToEndAsync() } else { $null }
@@ -163,9 +167,9 @@ function Invoke-ChildProcess {
         }
 
         if ($timedOut) {
-            $taskkill = Join-Path $env:WINDIR 'System32\taskkill.exe'
-            & $taskkill /PID $process.Id /T /F *> $null
-            $exited = $process.WaitForExit(5000)
+            $stopParams = @{ ProcessId = $process.Id; WaitSeconds = 5 }
+            if ($null -ne $processStartTime) { $stopParams['StartTime'] = $processStartTime }
+            $exited = Stop-ToolkitProcessTree @stopParams
             if (-not $exited) {
                 Write-Warning "进程树未能在 5 秒内退出：$($process.Id)"
             }
@@ -204,17 +208,35 @@ function Invoke-ChildProcess {
 
         $exitCode = if ($timedOut) { -1 } elseif ($process.HasExited) { $process.ExitCode } else { -1 }
         return [pscustomobject]@{
-            ExitCode       = $exitCode
-            TimedOut       = $timedOut
-            ElapsedSeconds = [double][math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
+            ExitCode         = $exitCode
+            TimedOut         = $timedOut
+            ElapsedSeconds   = [double][math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
+            ProcessId        = $process.Id
+            ProcessStartTime = $processStartTime
+            ProcessExited    = if ($timedOut) { $exited } else { $true }
         }
     }
     catch {
         Write-Warning "子进程执行失败：$($_.Exception.Message)"
+        $processId = 0
+        $processExited = $true
+        if ($process) {
+            # 未启动的 Process 对象取 Id 得到 $null 而非抛错，需显式判定后再转 int
+            $rawId = $null
+            try { $rawId = $process.Id } catch { $rawId = $null }
+            if ($null -ne $rawId) { $processId = [int]$rawId }
+            if ($processId -gt 0) {
+                # 已启动但无法确认退出状态时按未退出处理，交由调用方核对并清理
+                try { $processExited = $process.HasExited } catch { $processExited = $false }
+            }
+        }
         return [pscustomobject]@{
-            ExitCode       = -1
-            TimedOut       = $false
-            ElapsedSeconds = [double][math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
+            ExitCode         = -1
+            TimedOut         = $timedOut
+            ElapsedSeconds   = [double][math]::Round(((Get-Date) - $startTime).TotalSeconds, 2)
+            ProcessId        = $processId
+            ProcessStartTime = $processStartTime
+            ProcessExited    = $processExited
         }
     }
     finally {
@@ -233,6 +255,85 @@ function Invoke-ChildProcess {
             try { [Console]::CursorVisible = $true } catch { $null = $_ }
         }
     }
+}
+
+function Test-ToolkitProcessIdentity {
+    <#
+    .SYNOPSIS
+        判断指定 PID 是否仍对应原进程
+    .DESCRIPTION
+        按 PID 查询进程；指定 StartTime 时再核对进程启动时间（允许 2 秒误差），
+        避免 PID 被复用后误判或误杀无关进程。查不到进程或启动时间不匹配返回 $false。
+        内部辅助函数，不导出。
+    .PARAMETER ProcessId
+        进程 PID
+    .PARAMETER StartTime
+        原进程启动时间；省略时不核对启动时间
+    .EXAMPLE
+        Test-ToolkitProcessIdentity -ProcessId 12345 -StartTime $startTime
+        返回该 PID 是否仍为原先启动的进程
+    .NOTES
+        Author: SUNC
+        Version: 1.0.0
+    #>
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [Nullable[DateTime]]$StartTime
+    )
+
+    $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $process) { return $false }
+    if ($null -eq $StartTime) { return $true }
+    try {
+        return [math]::Abs(($process.StartTime - $StartTime).TotalSeconds) -lt 2
+    }
+    catch {
+        return $false
+    }
+}
+
+function Stop-ToolkitProcessTree {
+    <#
+    .SYNOPSIS
+        结束指定进程及其子进程并等待退出
+    .DESCRIPTION
+        对 PID 执行 taskkill /T /F 并轮询等待。指定 -StartTime 时先核对进程启动时间，
+        PID 已被其他进程复用或无法确认身份时不结束进程。$true 表示原进程已不存在
+        （PID 为 0、本来就不存在或已被其他进程复用），$false 表示等待超时后仍在运行
+        或无法确认身份而未补杀。
+    .PARAMETER ProcessId
+        要结束的进程 PID
+    .PARAMETER StartTime
+        原进程的启动时间；指定后用于防止 PID 复用误杀，传 $null 视为无法确认身份、不补杀
+    .PARAMETER WaitSeconds
+        等待进程退出的秒数，默认 5
+    .EXAMPLE
+        Stop-ToolkitProcessTree -ProcessId 12345 -StartTime $startTime
+        结束进程 12345 及其子进程并最多等待 5 秒
+    .NOTES
+        Author: SUNC
+        Version: 1.0.0
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [Nullable[DateTime]]$StartTime,
+        [int]$WaitSeconds = 5
+    )
+
+    if ($ProcessId -le 0) { return $true }
+    if ($PSBoundParameters.ContainsKey('StartTime') -and $null -eq $StartTime) { return $false }
+    if (-not (Test-ToolkitProcessIdentity -ProcessId $ProcessId -StartTime $StartTime)) { return $true }
+
+    $taskkill = Join-Path $env:WINDIR 'System32\taskkill.exe'
+    try { & $taskkill /PID $ProcessId /T /F *> $null } catch { $null = $_ }
+
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-ToolkitProcessIdentity -ProcessId $ProcessId -StartTime $StartTime)) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return -not (Test-ToolkitProcessIdentity -ProcessId $ProcessId -StartTime $StartTime)
 }
 
 function Invoke-WithTimeout {
