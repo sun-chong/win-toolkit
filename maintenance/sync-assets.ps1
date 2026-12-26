@@ -11,11 +11,18 @@
       distributions —— 分发清单，每项支持：
         name         —— 终端显示的条目名，可省略；省略时显示 sources
         root         —— 必填；本项源的基准目录，相对路径按用户主目录解析
-        sources      —— 必填；源列表（字符串数组），相对 root 解析，绝对路径直接使用
+        sources      —— 必填；源列表（字符串数组），相对 root 解析，绝对路径直接使用；
+                        含通配符（*、?、[a-z]）且字面路径不存在时按模式展开，
+                        匹配到的每项分别分发；* 只匹配该层不递归，无匹配时报错；
+                        同一分发项内多个源指向同一路径时只分发一次
         destinations —— 必填；目标父目录列表
         exclude      —— 可选；仅 copy 模式的目录镜像排除模式；
                         默认 __pycache__、*.pyc、.git、.DS_Store
         mode         —— 可选；copy（默认）或 link
+        clean        —— 可选；布尔，默认 false；为 true 时先清空每个目标目录内的
+                        全部内容（链接只删本体，保留目标目录本身）再分发；任一条目
+                        源解析失败时不清空；目标为盘符根、用户主目录或源祖先、
+                        位于源内或是链接时拒绝清空并报错
 
     目录镜像与链接替换都先在同级准备临时项，旧目标原子改名让位，新项改名到位后
     再删除旧目标。新链接建立前任一步失败时保留或回滚旧目标；新链接建立后若删除
@@ -53,7 +60,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 3.1.1
+    Version: 3.3.0
 #>
 
 param(
@@ -123,7 +130,7 @@ function Test-AssetsConfig {
         }
     }
 
-    $knownFields = @('name', 'root', 'sources', 'destinations', 'exclude', 'mode', 'source')
+    $knownFields = @('name', 'root', 'sources', 'destinations', 'exclude', 'mode', 'clean', 'source')
 
     for ($i = 0; $i -lt $distributions.Count; $i++) {
         $item = $distributions[$i]
@@ -200,6 +207,10 @@ function Test-AssetsConfig {
             } elseif ($mode -eq 'link' -and $null -ne $item.PSObject.Properties['exclude']) {
                 $errors.Add("$label 在 mode: link 下不支持 exclude（链接无法排除子项）；请删除 exclude 或拆分条目")
             }
+        }
+
+        if ($null -ne $item.PSObject.Properties['clean'] -and $item.clean -isnot [bool]) {
+            $errors.Add("$label 的 clean 必须是布尔值 true/false")
         }
 
         Write-ToolkitConfigWarnings -Object $item -KnownKeys $knownFields -Label $label
@@ -734,6 +745,83 @@ function Remove-DistributionLinkEntry {
     }
 }
 
+function Clear-DistributionDestination {
+    <#
+    .SYNOPSIS
+        清空目标目录内的全部内容，保留目录本身
+    .DESCRIPTION
+        删除目标目录第一层的全部文件、子目录与链接（链接只删本体，不动指向内容）。
+        目标不存在时返回 0，不创建目录。以下情况拒绝清空并报错：
+        目标是盘符根或 UNC 根；目标等于或包含 ProtectedPaths 中的任一路径；
+        目标等于或位于 SourcePaths 中的任一路径之内；目标本身是 Junction/符号链接；
+        目标存在但不是目录。文本路径与解析后的真实路径都会校验。
+    .PARAMETER Path
+        目标目录
+    .PARAMETER ProtectedPaths
+        受保护路径：目标不得等于或是它们的祖先（如用户主目录、条目 root、源）
+    .PARAMETER SourcePaths
+        源路径：目标不得等于或位于它们之内
+    .NOTES
+        Author: SunChong
+        Version: 1.0.0
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string[]]$ProtectedPaths = @(),
+        [string[]]$SourcePaths = @()
+    )
+
+    $destFull = Get-NormalizedDistributionPath -Path $Path
+    if ([System.IO.Path]::GetPathRoot($destFull) -eq $destFull) {
+        throw "目标是盘符根或 UNC 根，拒绝清空：$destFull"
+    }
+
+    $destItem = Get-Item -LiteralPath $destFull -Force -ErrorAction SilentlyContinue
+    if ($null -eq $destItem) { return 0 }
+    if ($destItem.LinkType -in @('Junction', 'SymbolicLink')) {
+        throw "目标是链接，拒绝清空：$destFull"
+    }
+    if (-not $destItem.PSIsContainer) {
+        throw "目标已存在但不是目录：$destFull"
+    }
+
+    $destReal = Get-NormalizedDistributionPath -Path (Resolve-DistributionRealPath -Path $destFull)
+    if ([System.IO.Path]::GetPathRoot($destReal) -eq $destReal) {
+        throw "目标是盘符根或 UNC 根，拒绝清空：$destReal"
+    }
+
+    foreach ($protected in @($ProtectedPaths)) {
+        if ([string]::IsNullOrWhiteSpace([string]$protected)) { continue }
+        $protectedFull = Get-NormalizedDistributionPath -Path ([string]$protected)
+        if (Test-DistributionPathIsWithin -Path $protectedFull -Parent $destFull) {
+            throw "目标包含受保护路径，拒绝清空：$destFull（受保护：$protectedFull）"
+        }
+        $protectedReal = Get-NormalizedDistributionPath -Path (Resolve-DistributionRealPath -Path $protectedFull)
+        if (Test-DistributionPathIsWithin -Path $protectedReal -Parent $destReal) {
+            throw "目标包含受保护路径，拒绝清空：$destReal（受保护：$protectedReal）"
+        }
+    }
+
+    foreach ($sourcePath in @($SourcePaths)) {
+        if ([string]::IsNullOrWhiteSpace([string]$sourcePath)) { continue }
+        $sourceFull = Get-NormalizedDistributionPath -Path ([string]$sourcePath)
+        if (Test-DistributionPathIsWithin -Path $destFull -Parent $sourceFull) {
+            throw "目标位于源内，拒绝清空：$destFull（源：$sourceFull）"
+        }
+        $sourceReal = Get-NormalizedDistributionPath -Path (Resolve-DistributionRealPath -Path $sourceFull)
+        if (Test-DistributionPathIsWithin -Path $destReal -Parent $sourceReal) {
+            throw "目标位于源内，拒绝清空：$destReal（源：$sourceReal）"
+        }
+    }
+
+    $removed = 0
+    foreach ($entry in @(Get-ChildItem -LiteralPath $destFull -Force)) {
+        Remove-DistributionLinkEntry -Path $entry.FullName
+        $removed++
+    }
+    return $removed
+}
+
 function New-DistributionLink {
     <#
     .SYNOPSIS
@@ -888,6 +976,66 @@ function New-DistributionLink {
     }
 }
 
+function Get-DistributionSourcePattern {
+    <#
+    .SYNOPSIS
+        把源路径转为通配符展开用的模式
+    .DESCRIPTION
+        相对源以 root 为基准拼接，绝对源按盘符根拼接。
+        root 与不含通配符的段按字面转义；含通配符的段若字面路径实际存在也按字面转义，
+        使目录名含 [ 等字符时不被误当模式；其余段保留通配符语义。
+    .PARAMETER Source
+        配置中的源字符串，可含 %VAR% 环境变量
+    .PARAMETER Root
+        已解析的 root 目录
+    .NOTES
+        Author: SunChong
+        Version: 1.0.0
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+
+    $expanded = [System.Environment]::ExpandEnvironmentVariables($Source)
+    if ([System.IO.Path]::IsPathRooted($expanded)) {
+        $basePath = [System.IO.Path]::GetPathRoot($expanded)
+        $relativePart = $expanded.Substring($basePath.Length)
+    }
+    else {
+        $basePath = Get-NormalizedDistributionPath -Path $Root
+        $relativePart = $expanded
+    }
+
+    $segments = @($relativePart -split '[\\/]+' | Where-Object { $_ -ne '' })
+    $patternParts = [System.Collections.Generic.List[string]]::new()
+    $patternParts.Add([System.Management.Automation.WildcardPattern]::Escape($basePath.TrimEnd('\', '/')))
+
+    $literalBase = $basePath
+    $patternStarted = $false
+    foreach ($segment in $segments) {
+        if ($patternStarted) {
+            $patternParts.Add($segment)
+            continue
+        }
+        if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($segment)) {
+            $candidate = Join-Path $literalBase $segment
+            if (Test-Path -LiteralPath $candidate) {
+                $patternParts.Add([System.Management.Automation.WildcardPattern]::Escape($segment))
+                $literalBase = $candidate
+                continue
+            }
+            $patternStarted = $true
+            $patternParts.Add($segment)
+            continue
+        }
+        $literalBase = Join-Path $literalBase $segment
+        $patternParts.Add([System.Management.Automation.WildcardPattern]::Escape($segment))
+    }
+
+    return ($patternParts -join '\')
+}
+
 # ==========================================================================
 # 主流程
 # ==========================================================================
@@ -951,65 +1099,133 @@ foreach ($item in @($config.distributions)) {
         $itemRoot = Resolve-ToolkitPathValue -Path ([string]$item.root) -Base $userHome
 
         $itemMode = if ($null -ne $item.PSObject.Properties['mode']) { [string]$item.mode } else { 'copy' }
+        $itemClean = $null -ne $item.PSObject.Properties['clean'] -and $item.clean -eq $true
+        $itemSources = [System.Collections.Generic.List[string]]::new()
+        $itemSourceFailed = $false
+        $seenSources = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
+        # 阶段一：解析并展开该条目的全部源
         foreach ($sourceValue in @($item.sources)) {
             $source = [string]$sourceValue
             # 每个源独立异常边界：路径解析或访问异常不中断后续源
             try {
                 $source = Resolve-ToolkitPathValue -Path $source -Base $itemRoot
 
-                if (-not (Test-Path -LiteralPath $source)) {
-                    foreach ($destinationConfig in @($item.destinations)) {
-                        if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
-                        $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
-                        try {
-                            $target = Get-DistributionTargetPath -Source $source -Destination $destination
-                        }
-                        catch {
-                            $target = $destination
-                        }
-                        Write-ToolkitMessage -Kind Error -Text "  ✗ $target：源不存在：$source"
+                $resolvedSources = @($source)
+                if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($source) -and -not (Test-Path -LiteralPath $source)) {
+                    $pattern = Get-DistributionSourcePattern -Source $sourceValue -Root $itemRoot
+                    $resolvedSources = @(
+                        Get-ChildItem -Path $pattern -Force -ErrorAction Stop |
+                            Sort-Object FullName |
+                            ForEach-Object { $_.FullName }
+                    )
+                    if ($resolvedSources.Count -eq 0) {
+                        Write-ToolkitMessage -Kind Error -Text "  ✗ $source：通配符无匹配项"
                         $failCount++
+                        $itemSourceFailed = $true
+                        continue
                     }
-                    continue
                 }
 
-                $isContainer = (Get-Item -LiteralPath $source -Force).PSIsContainer
+                foreach ($resolvedSource in $resolvedSources) {
+                    $resolvedSource = Get-NormalizedDistributionPath -Path $resolvedSource
+                    if (-not $seenSources.Add($resolvedSource)) { continue }
+                    $source = $resolvedSource
 
-                foreach ($destinationConfig in @($item.destinations)) {
-                    if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
+                    if (-not (Test-Path -LiteralPath $source)) {
+                        foreach ($destinationConfig in @($item.destinations)) {
+                            if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
+                            $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
+                            try {
+                                $target = Get-DistributionTargetPath -Source $source -Destination $destination
+                            }
+                            catch {
+                                $target = $destination
+                            }
+                            Write-ToolkitMessage -Kind Error -Text "  ✗ $target：源不存在：$source"
+                            $failCount++
+                        }
+                        $itemSourceFailed = $true
+                        continue
+                    }
 
-                    $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
-                    $target = $destination
-                    try {
-                        # 先算出完整落点，失败信息才能给出具体目标而不是父目录
-                        $target = Get-DistributionTargetPath -Source $source -Destination $destination
-                        if ($itemMode -eq 'link') {
-                            $link = New-DistributionLink -Source $source -Destination $destination
-                            Write-ToolkitMessage -Kind Success -Text "  ✓ $($link.Target)（$($link.LinkType) 链接）"
-                            $successCount++
-                        }
-                        elseif ($isContainer) {
-                            $excludePatterns = if ($null -ne $item.PSObject.Properties['exclude']) { @($item.exclude) } else { $script:DefaultExcludePatterns }
-                            $mirror = Copy-DirectoryMirror -Source $source -Destination $destination -Exclude $excludePatterns
-                            Write-ToolkitMessage -Kind Success -Text "  ✓ $($mirror.Target)（复制 $($mirror.CopiedFiles) 个文件，替换 $($mirror.RemovedFiles) 个）"
-                            $successCount++
-                        }
-                        else {
-                            $target = Copy-DistributionFile -Source $source -Destination $destination
-                            Write-ToolkitMessage -Kind Success -Text "  ✓ $target"
-                            $successCount++
-                        }
-                    }
-                    catch {
-                        Write-ToolkitMessage -Kind Error -Text "  ✗ $target：$($_.Exception.Message)"
-                        $failCount++
-                    }
+                    $itemSources.Add($source)
                 }
             }
             catch {
                 Write-ToolkitMessage -Kind Error -Text "  ✗ $source：$($_.Exception.Message)"
                 $failCount++
+                $itemSourceFailed = $true
+            }
+        }
+
+        # 阶段二：clean 时清空目标目录（每个目标只清一次，任一源解析失败则不清空）
+        $blockedDestinations = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        if ($itemClean -and -not $itemSourceFailed -and $itemSources.Count -gt 0) {
+            $cleanedDestinations = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $protectedPaths = @($userHome, $itemRoot) + @($itemSources)
+            foreach ($destinationConfig in @($item.destinations)) {
+                if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
+                $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
+                $destinationFull = Get-NormalizedDistributionPath -Path $destination
+                if (-not $cleanedDestinations.Add($destinationFull)) { continue }
+                try {
+                    $removedCount = Clear-DistributionDestination -Path $destinationFull -ProtectedPaths $protectedPaths -SourcePaths @($itemSources)
+                    if ($removedCount -gt 0) {
+                        Write-ToolkitMessage -Kind Success -Text "  ✓ $destinationFull：已清空 $removedCount 项"
+                    }
+                }
+                catch {
+                    Write-ToolkitMessage -Kind Error -Text "  ✗ $destinationFull：$($_.Exception.Message)"
+                    $failCount++
+                    [void]$blockedDestinations.Add($destinationFull)
+                }
+            }
+        }
+
+        # 阶段三：分发
+        foreach ($source in $itemSources) {
+            try {
+                $isContainer = (Get-Item -LiteralPath $source -Force).PSIsContainer
+            }
+            catch {
+                Write-ToolkitMessage -Kind Error -Text "  ✗ $source：$($_.Exception.Message)"
+                $failCount++
+                continue
+            }
+
+            foreach ($destinationConfig in @($item.destinations)) {
+                if ([string]::IsNullOrWhiteSpace([string]$destinationConfig)) { continue }
+
+                $destination = Resolve-ToolkitPathValue -Path ([string]$destinationConfig) -Base $userHome
+                $destinationFull = Get-NormalizedDistributionPath -Path $destination
+                if ($blockedDestinations.Contains($destinationFull)) { continue }
+
+                $target = $destination
+                try {
+                    # 先算出完整落点，失败信息才能给出具体目标而不是父目录
+                    $target = Get-DistributionTargetPath -Source $source -Destination $destination
+                    if ($itemMode -eq 'link') {
+                        $link = New-DistributionLink -Source $source -Destination $destination
+                        Write-ToolkitMessage -Kind Success -Text "  ✓ $($link.Target)（$($link.LinkType) 链接）"
+                        $successCount++
+                    }
+                    elseif ($isContainer) {
+                        $excludePatterns = if ($null -ne $item.PSObject.Properties['exclude']) { @($item.exclude) } else { $script:DefaultExcludePatterns }
+                        $mirror = Copy-DirectoryMirror -Source $source -Destination $destination -Exclude $excludePatterns
+                        Write-ToolkitMessage -Kind Success -Text "  ✓ $($mirror.Target)（复制 $($mirror.CopiedFiles) 个文件，替换 $($mirror.RemovedFiles) 个）"
+                        $successCount++
+                    }
+                    else {
+                        $target = Copy-DistributionFile -Source $source -Destination $destination
+                        Write-ToolkitMessage -Kind Success -Text "  ✓ $target"
+                        $successCount++
+                    }
+                }
+                catch {
+                    Write-ToolkitMessage -Kind Error -Text "  ✗ $target：$($_.Exception.Message)"
+                    $failCount++
+                }
             }
         }
     }

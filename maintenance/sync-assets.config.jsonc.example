@@ -13,7 +13,10 @@
   // 每个分发项自包含以下字段：
   //   root         —— 必填；本项源的基准目录，相对路径按用户主目录解析，
   //                   支持 %USERPROFILE% 等环境变量
-  //   sources      —— 必填；源列表（字符串数组），相对 root 解析，绝对路径直接使用
+  //   sources      —— 必填；源列表（字符串数组），相对 root 解析，绝对路径直接使用；
+  //                   含通配符（*、?、[a-z]）且字面路径不存在时按模式展开，
+  //                   匹配到的每项分别分发；* 只匹配该层不递归，无匹配时报错；
+  //                   同一分发项内多个源指向同一路径时只分发一次
   //   destinations —— 必填；目标父目录列表；文件落到 <destination>\<文件名>，
   //                   目录落到 <destination>\<源目录名>；相对路径按用户主目录解析
   //   name         —— 可选；终端显示的条目名，省略时显示 sources
@@ -23,6 +26,9 @@
   //                   copy：文件按字节复制，目录按镜像同步
   //                   link：目录创建 Junction，文件创建 HardLink；
   //                         link 模式不能写 exclude（链接无法排除子项）
+  //   clean        —— 可选；布尔，默认 false；为 true 时先清空每个目标目录里的全部内容
+  //                   （链接只删本体，保留目标目录本身）再分发该条目的所有源；
+  //                   条目任一源解析失败时不清空；清空为永久删除，不进回收站
   //
   // 省略 mode 即 copy：文件按字节复制；目录按镜像同步——目标同名目录会先清空再复制，
   // 源里删掉的文件不会残留。目录镜像先复制到同级临时目录，成功后原子替换旧目标；
@@ -61,6 +67,31 @@
       "destinations": [
         "%USERPROFILE%\\projects\\my-project\\.claude\\agents"
       ]
+    },
+
+    {
+      // 通配符：root 下匹配到的每一项分别分发（这里匹配 root 下所有子项）。
+      //   支持 *、?、[a-z]，可出现在任意路径段；展开包含隐藏项；
+      //   一个都没匹配到时该源报错，同条目其余源继续；字面路径段含 [ 等字符时
+      //   优先按字面存在匹配，不存在时按通配符解释（模式中字面 [ 用 [[] 表示）。
+      "name": "通配符 Skills",
+      "root": "%USERPROFILE%\\03-toolkit\\ai-assets\\skills",
+      "sources": ["*"],
+      "destinations": [
+        "%USERPROFILE%\\.orca\\bots\\mybot\\skills"
+      ]
+    },
+
+    {
+      // 清空目标再分发：适合独占的目标目录（目标里的旧内容会全部删除，链接只删本体）。
+      //   先解析条目全部源，任一源失败则不清空；清空为永久删除，不进回收站。
+      "name": "独占 Skills（清空后分发）",
+      "root": "%USERPROFILE%\\05-projects\\my-app\\.agents\\skills",
+      "sources": ["*"],
+      "destinations": [
+        "%USERPROFILE%\\.orca\\bots\\mybot\\skills"
+      ],
+      "clean": true
     },
 
     {
