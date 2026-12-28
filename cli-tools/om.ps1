@@ -40,7 +40,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 1.0.2
+    Version: 1.0.3
 #>
 
 param(
@@ -1127,9 +1127,7 @@ function Get-OmDetailLines {
     $lines = [System.Collections.Generic.List[string]]::new()
     $target = Get-OmDetailHeight -ViewHeight $Height
     if (-not $session) {
-        $empty = New-OmLine
-        Add-OmSegment -Line $empty -Text '（未选择会话）' -Color $script:OmPalette.Dim
-        $lines.Add((ConvertTo-OmAnsiLine -Segments $empty -Width $Width))
+        # 无任何会话时详情区留空
         while ($lines.Count -lt $target) { $lines.Add(' ' * $Width) }
         return @($lines)
     }
