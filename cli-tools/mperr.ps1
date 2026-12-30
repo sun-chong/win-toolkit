@@ -29,7 +29,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 1.1.0
+    Version: 1.1.1
 #>
 
 param(
@@ -93,20 +93,31 @@ function ConvertFrom-MperrLine {
         $reason = $reason -replace $FoldSuffixPattern, ''
     }
 
+    $reason = $reason.Trim()
+    $timestamp = [datetime]::ParseExact(
+        $timeText,
+        'yyyy/MM/dd HH:mm:ss',
+        [Globalization.CultureInfo]::InvariantCulture
+    )
+    $details = Get-MperrReasonDetails -Reason $reason -Timestamp $timestamp
+
     return [pscustomobject]@{
-        Timestamp   = [datetime]::ParseExact(
-            $timeText,
-            'yyyy/MM/dd HH:mm:ss',
-            [Globalization.CultureInfo]::InvariantCulture
-        )
-        TimeText    = $timeText
-        Caller      = $caller
-        Model       = $model
-        Provider    = $provider
-        Status      = $status
-        Reason      = $reason.Trim()
-        FoldedCount = $foldedCount
-        LineNumber  = $LineNumber
+        Timestamp    = $timestamp
+        TimeText     = $timeText
+        Caller       = $caller
+        Model        = $model
+        Provider     = $provider
+        Status       = $status
+        Reason       = $reason
+        FoldedCount  = $foldedCount
+        LineNumber   = $LineNumber
+        RecoveryTime = $details.RecoveryTime
+        Level        = $details.Level
+        TokenId      = $details.TokenId
+        UserId       = $details.UserId
+        Channel      = $details.Channel
+        QuotaPeriod  = $details.QuotaPeriod
+        Group        = $details.Group
     }
 }
 
@@ -185,80 +196,82 @@ function ConvertTo-MperrTimeZoneOffset {
     return [TimeSpan]::new($sign * $hours, $sign * $minutes, 0)
 }
 
-function Get-MperrRecoveryTime {
+function ConvertTo-MperrDateTimeOffset {
     param(
-        [pscustomobject]$Record
+        [string]$Text,
+        [TimeSpan]$Offset
     )
 
-    $reason = $Record.Reason
-    $invariant = [Globalization.CultureInfo]::InvariantCulture
+    $dateTime = [datetime]::MinValue
+    $parsed = [datetime]::TryParseExact(
+        $Text,
+        'yyyy-MM-dd HH:mm:ss',
+        [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::None,
+        [ref]$dateTime
+    )
+    if (-not $parsed) {
+        return $null
+    }
+    try {
+        return [datetimeoffset]::new($dateTime, $Offset)
+    }
+    catch {
+        return $null
+    }
+}
 
-    if ($reason -match '至 (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) 北京时间') {
-        $dateTime = [datetime]::MinValue
-        $parsed = [datetime]::TryParseExact(
-            $matches[1],
-            'yyyy-MM-dd HH:mm:ss',
-            $invariant,
-            [Globalization.DateTimeStyles]::None,
-            [ref]$dateTime
-        )
-        if ($parsed) {
-            try {
-                return [datetimeoffset]::new($dateTime, [TimeSpan]::FromHours(8))
-            }
-            catch {
-                return $null
-            }
+function Get-MperrRecoveryTime {
+    param(
+        [string]$Reason,
+        [datetime]$Timestamp
+    )
+
+    # Magpie 日志中的恢复时间统一按 UTC+8（北京时间）解析
+    $chinaOffset = [TimeSpan]::FromHours(8)
+
+    if ($Reason -match '至 (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) 北京时间') {
+        $recoveryTime = ConvertTo-MperrDateTimeOffset -Text $matches[1] -Offset $chinaOffset
+        if ($null -ne $recoveryTime) {
+            return $recoveryTime
         }
     }
 
-    if ($reason -match 'reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ([+-]\d{2}:?\d{2})') {
+    if ($Reason -match 'reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ([+-]\d{2}:?\d{2})') {
         $dateText = $matches[1]
-        $offsetText = $matches[2]
-        $dateTime = [datetime]::MinValue
-        $parsed = [datetime]::TryParseExact(
-            $dateText,
-            'yyyy-MM-dd HH:mm:ss',
-            $invariant,
-            [Globalization.DateTimeStyles]::None,
-            [ref]$dateTime
-        )
-        if ($parsed) {
-            $offset = ConvertTo-MperrTimeZoneOffset -OffsetText $offsetText
-            if ($null -ne $offset) {
-                try {
-                    return [datetimeoffset]::new($dateTime, $offset)
-                }
-                catch {
-                    return $null
-                }
+        $offset = ConvertTo-MperrTimeZoneOffset -OffsetText $matches[2]
+        if ($null -ne $offset) {
+            $recoveryTime = ConvertTo-MperrDateTimeOffset -Text $dateText -Offset $offset
+            if ($null -ne $recoveryTime) {
+                return $recoveryTime
             }
         }
     }
 
-    if ($reason -match 'not asked again before (\d{2}):(\d{2})(?::(\d{2}))?(?: UTC\+8| U…)') {
+    # 日志可能把末尾的 UTC+8 截断成「U…」
+    if ($Reason -match 'not asked again before (\d{2}):(\d{2})(?::(\d{2}))?(?: UTC\+8| U…)') {
         $hour = [int]$matches[1]
         $minute = [int]$matches[2]
         $second = 0
-        if ($matches.ContainsKey(3) -and $matches[3]) {
+        if ($matches[3]) {
             $second = [int]$matches[3]
         }
         if ($hour -lt 24 -and $minute -lt 60 -and $second -lt 60) {
-            $recordOffset = [TimeZoneInfo]::Local.GetUtcOffset($Record.Timestamp)
-            $recordTime = [datetimeoffset]::new($Record.Timestamp, $recordOffset)
+            $recordOffset = [TimeZoneInfo]::Local.GetUtcOffset($Timestamp)
+            $recordTime = [datetimeoffset]::new($Timestamp, $recordOffset)
             $recordMinute = $recordTime.AddTicks(
                 -($recordTime.Ticks % [TimeSpan]::TicksPerMinute)
             )
             $candidate = [datetime]::new(
-                $Record.Timestamp.Year,
-                $Record.Timestamp.Month,
-                $Record.Timestamp.Day,
+                $Timestamp.Year,
+                $Timestamp.Month,
+                $Timestamp.Day,
                 $hour,
                 $minute,
                 $second,
                 [DateTimeKind]::Unspecified
             )
-            $candidateTime = [datetimeoffset]::new($candidate, [TimeSpan]::FromHours(8))
+            $candidateTime = [datetimeoffset]::new($candidate, $chinaOffset)
             # 提示时间只到分钟时，同一分钟内不再顺延一天
             if ($candidateTime -lt $recordMinute) {
                 $candidateTime = $candidateTime.AddDays(1)
@@ -268,6 +281,71 @@ function Get-MperrRecoveryTime {
     }
 
     return $null
+}
+
+function Get-MperrReasonDetails {
+    param(
+        [string]$Reason,
+        [datetime]$Timestamp
+    )
+
+    $userId = $null
+    if ($Reason -match '用户 #(\d+) 处于拉黑期') {
+        $userId = $matches[1]
+    }
+
+    $level = $null
+    if ($Reason -match '[（(]\s*key\s*级\s*[）)]') {
+        $level = 'key 级'
+    }
+    elseif ($Reason -match '[（(]\s*用户级\s*[）)]' -or $null -ne $userId) {
+        $level = '用户级'
+    }
+
+    $tokenId = $null
+    if ($Reason -match '令牌 #(\d+)') {
+        $tokenId = $matches[1]
+    }
+
+    $channel = $null
+    if ($Reason -match '渠道 #(\d+)[「“]([^」”]*)[」”]') {
+        $channel = [pscustomobject]@{
+            Id   = $matches[1]
+            Name = $matches[2]
+        }
+    }
+
+    $quotaPeriod = $null
+    if ($Reason -match '(\d+)-hour usage quota') {
+        $quotaPeriod = "$($matches[1]) 小时"
+    }
+    elseif ($Reason -match 'weekly usage quota') {
+        $quotaPeriod = '每周'
+    }
+    elseif ($Reason -match 'monthly usage quota') {
+        $quotaPeriod = '每月'
+    }
+    elseif ($Reason -match 'daily usage quota') {
+        $quotaPeriod = '每日'
+    }
+
+    $group = $null
+    if ($Reason -match 'under group (.+?) \(([^)]+)\)') {
+        $group = [pscustomobject]@{
+            Name = $matches[1]
+            Plan = $matches[2]
+        }
+    }
+
+    return [pscustomobject]@{
+        RecoveryTime = (Get-MperrRecoveryTime -Reason $Reason -Timestamp $Timestamp)
+        Level        = $level
+        TokenId      = $tokenId
+        UserId       = $userId
+        Channel      = $channel
+        QuotaPeriod  = $quotaPeriod
+        Group        = $group
+    }
 }
 
 function Format-MperrRecoveryState {
@@ -281,30 +359,39 @@ function Format-MperrRecoveryState {
     }
 
     $remaining = $RecoveryTime - $Now
+    $parts = [Collections.Generic.List[string]]::new()
     if ($remaining.TotalDays -ge 1) {
-        $days = [int][math]::Floor($remaining.TotalDays)
-        $hours = $remaining.Hours
-        if ($hours -gt 0) {
-            return "还剩 $days 天 $hours 小时"
+        $parts.Add("$([int][math]::Floor($remaining.TotalDays)) 天")
+        if ($remaining.Hours -gt 0) {
+            $parts.Add("$($remaining.Hours) 小时")
         }
-        return "还剩 $days 天"
     }
-
-    if ($remaining.TotalHours -ge 1) {
-        $hours = [int][math]::Floor($remaining.TotalHours)
-        $minutes = $remaining.Minutes
-        if ($minutes -gt 0) {
-            return "还剩 $hours 小时 $minutes 分钟"
+    elseif ($remaining.TotalHours -ge 1) {
+        $parts.Add("$([int][math]::Floor($remaining.TotalHours)) 小时")
+        if ($remaining.Minutes -gt 0) {
+            $parts.Add("$($remaining.Minutes) 分钟")
         }
-        return "还剩 $hours 小时"
     }
-
-    if ($remaining.TotalMinutes -ge 1) {
-        $minutes = [int][math]::Floor($remaining.TotalMinutes)
-        return "还剩 $minutes 分钟"
+    elseif ($remaining.TotalMinutes -ge 1) {
+        $parts.Add("$([int][math]::Floor($remaining.TotalMinutes)) 分钟")
     }
+    else {
+        return '还剩不到 1 分钟'
+    }
+    return "还剩 $($parts -join ' ')"
+}
 
-    return '还剩不到 1 分钟'
+function Add-MperrField {
+    param(
+        [Collections.Generic.List[object]]$Fields,
+        [string]$Label,
+        [string]$Value
+    )
+
+    $Fields.Add([pscustomobject]@{
+            Label = $Label
+            Value = $Value
+        })
 }
 
 function Get-MperrKeyInfo {
@@ -314,81 +401,38 @@ function Get-MperrKeyInfo {
     )
 
     $fields = [Collections.Generic.List[object]]::new()
-    $reason = $Record.Reason
 
-    $recoveryTime = Get-MperrRecoveryTime -Record $Record
-    if ($null -ne $recoveryTime) {
-        $recoveryText = $recoveryTime.ToLocalTime().ToString(
+    if ($null -ne $Record.RecoveryTime) {
+        $recoveryText = $Record.RecoveryTime.ToLocalTime().ToString(
             'yyyy-MM-dd HH:mm:ss',
             [Globalization.CultureInfo]::InvariantCulture
         )
-        $recoveryState = Format-MperrRecoveryState -RecoveryTime $recoveryTime -Now $Now
-        $fields.Add([pscustomobject]@{
-                Label = '恢复时间'
-                Value = "$recoveryText（$recoveryState）"
-            })
+        $recoveryState = Format-MperrRecoveryState -RecoveryTime $Record.RecoveryTime -Now $Now
+        Add-MperrField -Fields $fields -Label '恢复时间' -Value "$recoveryText（$recoveryState）"
     }
 
-    $level = $null
-    if ($reason -match '[（(]\s*key\s*级\s*[）)]') {
-        $level = 'key 级'
-    }
-    elseif ($reason -match '[（(]\s*用户级\s*[）)]' -or $reason -match '用户 #\d+ 处于拉黑期') {
-        $level = '用户级'
-    }
-    if ($level) {
-        $fields.Add([pscustomobject]@{
-                Label = '层级'
-                Value = $level
-            })
+    if ($Record.Level) {
+        Add-MperrField -Fields $fields -Label '层级' -Value $Record.Level
     }
 
-    if ($reason -match '令牌 #(\d+)') {
-        $fields.Add([pscustomobject]@{
-                Label = '令牌'
-                Value = "#$($matches[1])"
-            })
+    if ($Record.TokenId) {
+        Add-MperrField -Fields $fields -Label '令牌' -Value "#$($Record.TokenId)"
     }
 
-    if ($reason -match '用户 #(\d+) 处于拉黑期') {
-        $fields.Add([pscustomobject]@{
-                Label = '用户'
-                Value = "#$($matches[1])"
-            })
+    if ($Record.UserId) {
+        Add-MperrField -Fields $fields -Label '用户' -Value "#$($Record.UserId)"
     }
 
-    if ($reason -match '渠道 #(\d+)[「“]([^」”]*)[」”]') {
-        $fields.Add([pscustomobject]@{
-                Label = '渠道'
-                Value = "#$($matches[1])「$($matches[2])」"
-            })
+    if ($null -ne $Record.Channel) {
+        Add-MperrField -Fields $fields -Label '渠道' -Value "#$($Record.Channel.Id)「$($Record.Channel.Name)」"
     }
 
-    $quotaPeriod = $null
-    if ($reason -match '(\d+)-hour usage quota') {
-        $quotaPeriod = "$($matches[1]) 小时"
-    }
-    elseif ($reason -match 'weekly usage quota') {
-        $quotaPeriod = '每周'
-    }
-    elseif ($reason -match 'monthly usage quota') {
-        $quotaPeriod = '每月'
-    }
-    elseif ($reason -match 'daily usage quota') {
-        $quotaPeriod = '每日'
-    }
-    if ($quotaPeriod) {
-        $fields.Add([pscustomobject]@{
-                Label = '额度周期'
-                Value = $quotaPeriod
-            })
+    if ($Record.QuotaPeriod) {
+        Add-MperrField -Fields $fields -Label '额度周期' -Value $Record.QuotaPeriod
     }
 
-    if ($reason -match 'under group (.+?) \(([^)]+)\)') {
-        $fields.Add([pscustomobject]@{
-                Label = '分组'
-                Value = "$($matches[1]) ($($matches[2]))"
-            })
+    if ($null -ne $Record.Group) {
+        Add-MperrField -Fields $fields -Label '分组' -Value "$($Record.Group.Name) ($($Record.Group.Plan))"
     }
 
     return $fields.ToArray()
@@ -451,17 +495,16 @@ for ($recordIndex = 0; $recordIndex -lt $shownRecords.Count; $recordIndex++) {
     Write-Host '  ' -NoNewline
     Write-ToolkitMessage -Color Cyan -Text $route
 
-    $hasKeyInfo = $false
-    foreach ($field in $keyFields) {
-        if ($hasKeyInfo) {
+    for ($fieldIndex = 0; $fieldIndex -lt $keyFields.Count; $fieldIndex++) {
+        if ($fieldIndex -gt 0) {
             Write-Host '  ' -NoNewline
         }
+        $field = $keyFields[$fieldIndex]
         Write-ToolkitMessage -Color DarkGray -Text $field.Label -NoNewline
         Write-Host ' ' -NoNewline
         Write-ToolkitMessage -Color Yellow -Text $field.Value -NoNewline
-        $hasKeyInfo = $true
     }
-    if ($hasKeyInfo) {
+    if ($keyFields.Count -gt 0) {
         Write-Host '  ' -NoNewline
     }
     Write-ToolkitMessage -Color DarkGray -Text '原文：' -NoNewline
