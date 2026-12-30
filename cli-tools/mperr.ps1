@@ -4,8 +4,11 @@
 
 .DESCRIPTION
     从 Magpie 日志中提取模型调用失败记录，排除调用方主动取消的 499，
-    按时间倒序显示近期报错。默认读取 %LOCALAPPDATA%\magpie\logs\app.log，
-    显示最近 20 条，可用 -c（-Count）调整条数；-h（-Help）显示帮助。
+    按时间倒序显示近期报错。每条报错分两行展示：第一行是时间、状态和
+    提供方/模型；第二行单独展示可识别的恢复时间、限流层级、令牌、用户、
+    渠道、额度周期、分组等关键信息，并附完整原文。默认读取
+    %LOCALAPPDATA%\magpie\logs\app.log，显示最近 20 条，可用 -c（-Count）
+    调整条数；-h（-Help）显示帮助。
 
 .PARAMETER Count
     显示条数，必须为正整数，默认 20。
@@ -26,7 +29,7 @@
 
 .NOTES
     Author: SunChong
-    Version: 1.0.0
+    Version: 1.1.0
 #>
 
 param(
@@ -163,33 +166,232 @@ function Get-MperrStatusColor {
     }
 }
 
-function Format-MperrText {
+function ConvertTo-MperrTimeZoneOffset {
     param(
-        [string]$Text,
-        [int]$Width,
-        [switch]$Pad
+        [string]$OffsetText
     )
 
-    if ($Width -le 0) { return '' }
-    if (-not $Text) {
-        if ($Pad) { return ' ' * $Width }
-        return ''
-    }
-    if ((Get-DisplayWidth -Text $Text) -le $Width) {
-        if ($Pad) {
-            return Format-ToolkitDisplayText -Text $Text -Width $Width
-        }
-        return $Text
+    if ($OffsetText -notmatch '^([+-])(\d{2}):?(\d{2})$') {
+        return $null
     }
 
-    if ($Width -eq 1) { return '…' }
-    $bodyWidth = $Width - (Get-DisplayWidth -Text '…')
-    $body = Format-ToolkitDisplayText -Text $Text -Width $bodyWidth -Truncate -NoPad
-    $result = $body + '…'
-    if ($Pad) {
-        return Format-ToolkitDisplayText -Text $result -Width $Width
+    $sign = if ($matches[1] -eq '-') { -1 } else { 1 }
+    $hours = [int]$matches[2]
+    $minutes = [int]$matches[3]
+    # DateTimeOffset 允许的偏移范围是 ±14 小时
+    if ($minutes -gt 59 -or $hours -gt 14 -or ($hours -eq 14 -and $minutes -gt 0)) {
+        return $null
     }
-    return $result
+    return [TimeSpan]::new($sign * $hours, $sign * $minutes, 0)
+}
+
+function Get-MperrRecoveryTime {
+    param(
+        [pscustomobject]$Record
+    )
+
+    $reason = $Record.Reason
+    $invariant = [Globalization.CultureInfo]::InvariantCulture
+
+    if ($reason -match '至 (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) 北京时间') {
+        $dateTime = [datetime]::MinValue
+        $parsed = [datetime]::TryParseExact(
+            $matches[1],
+            'yyyy-MM-dd HH:mm:ss',
+            $invariant,
+            [Globalization.DateTimeStyles]::None,
+            [ref]$dateTime
+        )
+        if ($parsed) {
+            try {
+                return [datetimeoffset]::new($dateTime, [TimeSpan]::FromHours(8))
+            }
+            catch {
+                return $null
+            }
+        }
+    }
+
+    if ($reason -match 'reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ([+-]\d{2}:?\d{2})') {
+        $dateText = $matches[1]
+        $offsetText = $matches[2]
+        $dateTime = [datetime]::MinValue
+        $parsed = [datetime]::TryParseExact(
+            $dateText,
+            'yyyy-MM-dd HH:mm:ss',
+            $invariant,
+            [Globalization.DateTimeStyles]::None,
+            [ref]$dateTime
+        )
+        if ($parsed) {
+            $offset = ConvertTo-MperrTimeZoneOffset -OffsetText $offsetText
+            if ($null -ne $offset) {
+                try {
+                    return [datetimeoffset]::new($dateTime, $offset)
+                }
+                catch {
+                    return $null
+                }
+            }
+        }
+    }
+
+    if ($reason -match 'not asked again before (\d{2}):(\d{2})(?::(\d{2}))?(?: UTC\+8| U…)') {
+        $hour = [int]$matches[1]
+        $minute = [int]$matches[2]
+        $second = 0
+        if ($matches.ContainsKey(3) -and $matches[3]) {
+            $second = [int]$matches[3]
+        }
+        if ($hour -lt 24 -and $minute -lt 60 -and $second -lt 60) {
+            $recordOffset = [TimeZoneInfo]::Local.GetUtcOffset($Record.Timestamp)
+            $recordTime = [datetimeoffset]::new($Record.Timestamp, $recordOffset)
+            $recordMinute = $recordTime.AddTicks(
+                -($recordTime.Ticks % [TimeSpan]::TicksPerMinute)
+            )
+            $candidate = [datetime]::new(
+                $Record.Timestamp.Year,
+                $Record.Timestamp.Month,
+                $Record.Timestamp.Day,
+                $hour,
+                $minute,
+                $second,
+                [DateTimeKind]::Unspecified
+            )
+            $candidateTime = [datetimeoffset]::new($candidate, [TimeSpan]::FromHours(8))
+            # 提示时间只到分钟时，同一分钟内不再顺延一天
+            if ($candidateTime -lt $recordMinute) {
+                $candidateTime = $candidateTime.AddDays(1)
+            }
+            return $candidateTime
+        }
+    }
+
+    return $null
+}
+
+function Format-MperrRecoveryState {
+    param(
+        [datetimeoffset]$RecoveryTime,
+        [datetimeoffset]$Now
+    )
+
+    if ($RecoveryTime -le $Now) {
+        return '已恢复'
+    }
+
+    $remaining = $RecoveryTime - $Now
+    if ($remaining.TotalDays -ge 1) {
+        $days = [int][math]::Floor($remaining.TotalDays)
+        $hours = $remaining.Hours
+        if ($hours -gt 0) {
+            return "还剩 $days 天 $hours 小时"
+        }
+        return "还剩 $days 天"
+    }
+
+    if ($remaining.TotalHours -ge 1) {
+        $hours = [int][math]::Floor($remaining.TotalHours)
+        $minutes = $remaining.Minutes
+        if ($minutes -gt 0) {
+            return "还剩 $hours 小时 $minutes 分钟"
+        }
+        return "还剩 $hours 小时"
+    }
+
+    if ($remaining.TotalMinutes -ge 1) {
+        $minutes = [int][math]::Floor($remaining.TotalMinutes)
+        return "还剩 $minutes 分钟"
+    }
+
+    return '还剩不到 1 分钟'
+}
+
+function Get-MperrKeyInfo {
+    param(
+        [pscustomobject]$Record,
+        [datetimeoffset]$Now = [datetimeoffset]::Now
+    )
+
+    $fields = [Collections.Generic.List[object]]::new()
+    $reason = $Record.Reason
+
+    $recoveryTime = Get-MperrRecoveryTime -Record $Record
+    if ($null -ne $recoveryTime) {
+        $recoveryText = $recoveryTime.ToLocalTime().ToString(
+            'yyyy-MM-dd HH:mm:ss',
+            [Globalization.CultureInfo]::InvariantCulture
+        )
+        $recoveryState = Format-MperrRecoveryState -RecoveryTime $recoveryTime -Now $Now
+        $fields.Add([pscustomobject]@{
+                Label = '恢复时间'
+                Value = "$recoveryText（$recoveryState）"
+            })
+    }
+
+    $level = $null
+    if ($reason -match '[（(]\s*key\s*级\s*[）)]') {
+        $level = 'key 级'
+    }
+    elseif ($reason -match '[（(]\s*用户级\s*[）)]' -or $reason -match '用户 #\d+ 处于拉黑期') {
+        $level = '用户级'
+    }
+    if ($level) {
+        $fields.Add([pscustomobject]@{
+                Label = '层级'
+                Value = $level
+            })
+    }
+
+    if ($reason -match '令牌 #(\d+)') {
+        $fields.Add([pscustomobject]@{
+                Label = '令牌'
+                Value = "#$($matches[1])"
+            })
+    }
+
+    if ($reason -match '用户 #(\d+) 处于拉黑期') {
+        $fields.Add([pscustomobject]@{
+                Label = '用户'
+                Value = "#$($matches[1])"
+            })
+    }
+
+    if ($reason -match '渠道 #(\d+)[「“]([^」”]*)[」”]') {
+        $fields.Add([pscustomobject]@{
+                Label = '渠道'
+                Value = "#$($matches[1])「$($matches[2])」"
+            })
+    }
+
+    $quotaPeriod = $null
+    if ($reason -match '(\d+)-hour usage quota') {
+        $quotaPeriod = "$($matches[1]) 小时"
+    }
+    elseif ($reason -match 'weekly usage quota') {
+        $quotaPeriod = '每周'
+    }
+    elseif ($reason -match 'monthly usage quota') {
+        $quotaPeriod = '每月'
+    }
+    elseif ($reason -match 'daily usage quota') {
+        $quotaPeriod = '每日'
+    }
+    if ($quotaPeriod) {
+        $fields.Add([pscustomobject]@{
+                Label = '额度周期'
+                Value = $quotaPeriod
+            })
+    }
+
+    if ($reason -match 'under group (.+?) \(([^)]+)\)') {
+        $fields.Add([pscustomobject]@{
+                Label = '分组'
+                Value = "$($matches[1]) ($($matches[2]))"
+            })
+    }
+
+    return $fields.ToArray()
 }
 
 if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
@@ -222,53 +424,23 @@ else {
     "共 $($records.Count) 条"
 }
 
-$statusLabels = @($shownRecords | ForEach-Object { "[$(Get-MperrStatusLabel -Status $_.Status)]" })
-$statusWidth = ($statusLabels | ForEach-Object { Get-DisplayWidth -Text $_ } | Measure-Object -Maximum).Maximum
-$routeTexts = @($shownRecords | ForEach-Object { "$($_.Provider) / $($_.Model)" })
-$maxRouteWidth = ($routeTexts | ForEach-Object { Get-DisplayWidth -Text $_ } | Measure-Object -Maximum).Maximum
-$maxFoldedWidth = 0
-foreach ($record in $shownRecords) {
-    if ($record.FoldedCount -gt 0) {
-        $foldedText = "（另有 $($record.FoldedCount) 次同类错误）"
-        $foldedTextWidth = Get-DisplayWidth -Text $foldedText
-        if ($foldedTextWidth -gt $maxFoldedWidth) {
-            $maxFoldedWidth = $foldedTextWidth
-        }
-    }
-}
-
-$consoleWidth = [Math]::Max(80, (Get-ToolkitConsoleWidth -Default 120))
-$availableWidth = $consoleWidth - 19 - 2 - $statusWidth - 2 - 2
-$minReasonWidth = [Math]::Max(20, $maxFoldedWidth + 8)
-$routeWidth = [Math]::Max(
-    12,
-    [Math]::Min($maxRouteWidth, $availableWidth - $minReasonWidth)
-)
-$reasonWidth = $availableWidth - $routeWidth
-
 Write-Host ''
 Write-ToolkitMessage -Kind Info -Text "Magpie 模型报错 · $summary"
 Write-Host ''
 
-foreach ($record in $shownRecords) {
+$now = [datetimeoffset]::Now
+for ($recordIndex = 0; $recordIndex -lt $shownRecords.Count; $recordIndex++) {
+    $record = $shownRecords[$recordIndex]
     $time = $record.Timestamp.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-    $statusLabel = Format-ToolkitDisplayText `
-        -Text "[$(Get-MperrStatusLabel -Status $record.Status)]" `
-        -Width $statusWidth
-    $route = Format-MperrText `
-        -Text "$($record.Provider) / $($record.Model)" `
-        -Width $routeWidth `
-        -Pad
-
+    $statusLabel = "[$(Get-MperrStatusLabel -Status $record.Status)]"
+    $route = "$($record.Provider) / $($record.Model)"
     $folded = if ($record.FoldedCount -gt 0) {
         "（另有 $($record.FoldedCount) 次同类错误）"
     }
     else {
         ''
     }
-    $foldedWidth = if ($folded) { Get-DisplayWidth -Text $folded } else { 0 }
-    $reasonBodyWidth = [Math]::Max(4, $reasonWidth - $foldedWidth)
-    $reason = Format-MperrText -Text $record.Reason -Width $reasonBodyWidth
+    $keyFields = @(Get-MperrKeyInfo -Record $record -Now $now)
 
     Write-ToolkitMessage -Color DarkGray -Text $time -NoNewline
     Write-Host '  ' -NoNewline
@@ -277,7 +449,25 @@ foreach ($record in $shownRecords) {
         -Text $statusLabel `
         -NoNewline
     Write-Host '  ' -NoNewline
-    Write-ToolkitMessage -Color Cyan -Text $route -NoNewline
-    Write-Host '  ' -NoNewline
-    Write-Host "$reason$folded"
+    Write-ToolkitMessage -Color Cyan -Text $route
+
+    $hasKeyInfo = $false
+    foreach ($field in $keyFields) {
+        if ($hasKeyInfo) {
+            Write-Host '  ' -NoNewline
+        }
+        Write-ToolkitMessage -Color DarkGray -Text $field.Label -NoNewline
+        Write-Host ' ' -NoNewline
+        Write-ToolkitMessage -Color Yellow -Text $field.Value -NoNewline
+        $hasKeyInfo = $true
+    }
+    if ($hasKeyInfo) {
+        Write-Host '  ' -NoNewline
+    }
+    Write-ToolkitMessage -Color DarkGray -Text '原文：' -NoNewline
+    Write-Host "$($record.Reason)$folded"
+
+    if ($recordIndex -lt $shownRecords.Count - 1) {
+        Write-Host ''
+    }
 }
