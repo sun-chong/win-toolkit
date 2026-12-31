@@ -245,7 +245,7 @@ if (-not (Test-ExternalCommand -Name 'omp')) {
 if ([string]::IsNullOrWhiteSpace($AgentDir)) {
     $AgentDir = Get-ToolkitPath -Name UserHome -Child '.omp\agent'
 }
-$AgentDir = [System.IO.Path]::GetFullPath($AgentDir)
+$AgentDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AgentDir)
 if (-not (Test-Path -LiteralPath $AgentDir -PathType Container)) {
     Write-OmpApplyLog -Apply $applyFlag -Text '清理失败：OMP agent 目录不存在'
     Write-ToolkitMessage -Kind Error -Text "OMP agent 目录不存在：$AgentDir"
@@ -284,8 +284,14 @@ if ($null -eq $report -or $report -isnot [pscustomobject]) {
     exit 1
 }
 
-$archiveErrors = @($report.archive.errors | Where-Object { $_ })
-if ($Apply -and ($report.apply -ne $true -or $archiveErrors.Count -gt 0)) {
+$archiveReport = $report.archive
+$archiveShapeValid = ($null -ne $archiveReport) -and ($null -ne $archiveReport.PSObject.Properties['errors'])
+$archiveErrors = @()
+if ($archiveShapeValid) { $archiveErrors = @($archiveReport.errors | Where-Object { $_ }) }
+if ($Apply -and ($report.apply -ne $true -or -not $archiveShapeValid -or $archiveErrors.Count -gt 0)) {
+    if (-not $archiveShapeValid) {
+        Write-ToolkitMessage -Kind Error -Text 'omp gc 输出缺少 archive.errors 字段，停止清理'
+    }
     foreach ($errText in $archiveErrors) {
         Write-ToolkitMessage -Kind Error -Text "  ✗ omp gc 归档错误：$errText"
     }
@@ -345,8 +351,9 @@ foreach ($cwdDir in $touchedCwdDirs) {
 }
 
 $freedText = Format-CleanBytes -Bytes $removedBytes
+$archiveKind = if ($removeFailures -gt 0) { 'Warning' } else { 'Success' }
 Write-ToolkitMessage -Kind Success -Text ("omp gc 完成：扫描 {0}，归档 {1}，活动跳过 {2}，历史库删除 {3} 行" -f $report.archive.scanned, $report.archive.archived, $report.archive.skippedActive, $report.archive.historyRowsDeleted)
-Write-ToolkitMessage -Kind Success -Text ("归档清理：删除 {0} 个条目，释放 {1}" -f $removedEntries, $freedText)
+Write-ToolkitMessage -Kind $archiveKind -Text ("归档清理：删除 {0} 个条目，释放 {1}，失败 {2} 个" -f $removedEntries, $freedText, $removeFailures)
 Write-OmpApplyLog -Apply $applyFlag -Text ("清理 $Days 天前 OMP 会话：归档 {0} 个，删除归档条目 {1} 个，释放 {2}，失败 {3} 个" -f $report.archive.archived, $removedEntries, $freedText, $removeFailures)
 
 if ($removeFailures -gt 0) { exit 1 }
