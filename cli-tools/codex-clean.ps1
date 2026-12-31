@@ -200,9 +200,72 @@ conn.close()
 print(json.dumps({'dbPath': str(db_path), 'threads': threads, 'edges': edges}, ensure_ascii=True))
 '@
 
-    $raw = & python -I -X utf8 -c $pyScript $CodexHome
+    $raw = & python -I -X utf8 -c $pyScript $CodexHome 2>&1
     if ($LASTEXITCODE -ne 0 -or -not $raw) {
+        $detail = (@($raw | ForEach-Object { "$_" } | Where-Object { $_.Trim() }) -join ' ').Trim()
+        if ($detail) { throw "读取 Codex 状态库失败（python 退出码 $LASTEXITCODE）：$detail" }
         throw "读取 Codex 状态库失败（python 退出码 $LASTEXITCODE）"
+    }
+    return (($raw -join "`n") | ConvertFrom-Json -ErrorAction Stop)
+}
+
+# 只读查询单个线程的实时状态：存在性、最后活动时间、置顶与直接子线程
+function Read-CodexThreadLiveState {
+    param(
+        [string]$CodexHome,
+        [string]$ThreadId
+    )
+
+    $pyScript = @'
+import json, re, sqlite3, sys
+from pathlib import Path
+
+home = Path(sys.argv[1]).resolve()
+thread_id = sys.argv[2]
+state_files = []
+for entry in home.iterdir():
+    m = re.fullmatch(r'state_(\d+)\.sqlite', entry.name)
+    if m and entry.is_file():
+        state_files.append((int(m.group(1)), entry))
+if not state_files:
+    print('no state_*.sqlite', file=sys.stderr)
+    sys.exit(2)
+_, db_path = max(state_files)
+conn = sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)
+cols = [r[1] for r in conn.execute('PRAGMA table_info(threads)')]
+if not {'id', 'updated_at'}.issubset(set(cols)):
+    print('threads table missing id or updated_at', file=sys.stderr)
+    sys.exit(3)
+pinned_expr = 'is_pinned' if 'is_pinned' in cols else '0'
+row = conn.execute(
+    'SELECT id, updated_at, ' + pinned_expr + ' FROM threads WHERE id = ?', (thread_id,)
+).fetchone()
+result = {'exists': row is not None, 'updatedAt': 0, 'isPinned': False, 'childIds': []}
+if row is not None:
+    result['updatedAt'] = row[1]
+    result['isPinned'] = bool(row[2])
+edge_cols = [r[1] for r in conn.execute('PRAGMA table_info(thread_spawn_edges)')]
+if {'parent_thread_id', 'child_thread_id'}.issubset(set(edge_cols)):
+    result['childIds'] += [
+        child for (child,) in conn.execute(
+            'SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ? AND child_thread_id != ?',
+            (thread_id, thread_id))
+    ]
+if 'attached_thread_parent_id' in cols:
+    result['childIds'] += [
+        child for (child,) in conn.execute(
+            'SELECT id FROM threads WHERE attached_thread_parent_id = ? AND id != ?',
+            (thread_id, thread_id))
+    ]
+conn.close()
+print(json.dumps(result, ensure_ascii=True))
+'@
+
+    $raw = & python -I -X utf8 -c $pyScript $CodexHome $ThreadId 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not $raw) {
+        $detail = (@($raw | ForEach-Object { "$_" } | Where-Object { $_.Trim() }) -join ' ').Trim()
+        if ($detail) { throw "读取 Codex 线程实时状态失败（python 退出码 $LASTEXITCODE）：$detail" }
+        throw "读取 Codex 线程实时状态失败（python 退出码 $LASTEXITCODE）"
     }
     return (($raw -join "`n") | ConvertFrom-Json -ErrorAction Stop)
 }
@@ -334,7 +397,6 @@ function Get-CodexCleanPlan {
         if (-not $baseEligible[$id]) {
             if ([int64]$thread.updatedAt -ge $CutoffUnix) { $skipReasons[$id] = '未到期' }
             elseif ([bool]$thread.isPinned) { $skipReasons[$id] = '置顶' }
-            elseif ($locked[$id]) { $skipReasons[$id] = '运行中' }
             else { $skipReasons[$id] = '运行中' }
             continue
         }
@@ -389,7 +451,7 @@ if ([string]::IsNullOrWhiteSpace($CodexHome)) {
     if (-not [string]::IsNullOrWhiteSpace($env:CODEX_HOME)) { $CodexHome = $env:CODEX_HOME }
     else { $CodexHome = Get-ToolkitPath -Name UserHome -Child '.codex' }
 }
-$CodexHome = [System.IO.Path]::GetFullPath($CodexHome)
+$CodexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CodexHome)
 if (-not (Test-Path -LiteralPath $CodexHome -PathType Container)) {
     Write-CodexApplyLog -Apply $applyFlag -Text '清理失败：Codex 目录不存在'
     Write-ToolkitMessage -Kind Error -Text "Codex 目录不存在：$CodexHome"
@@ -449,6 +511,7 @@ $deleted = 0
 $failed = 0
 $freedBytes = [int64]0
 $blockedIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$deletedIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($id in $plan.DeleteOrder) {
     $children = if ($plan.ChildrenByParent.ContainsKey($id)) { $plan.ChildrenByParent[$id] } else { @() }
     $blockedChild = $null
@@ -464,6 +527,29 @@ foreach ($id in $plan.DeleteOrder) {
     $thread = $plan.ThreadsById[$id]
     if (Test-CodexThreadLocked -CodexHome $CodexHome -ThreadId $id) {
         Write-ToolkitMessage -Kind Warning -Text "  - ${id}：运行中，跳过"
+        [void]$blockedIds.Add($id)
+        $skipped++
+        continue
+    }
+    # 计划生成到实际删除之间状态可能变化：置顶、恢复活动或新增子线程都不能删
+    try {
+        $live = Read-CodexThreadLiveState -CodexHome $CodexHome -ThreadId $id
+    }
+    catch {
+        Write-ToolkitMessage -Kind Error -Text "  ✗ ${id}：$($_.Exception.Message)"
+        [void]$blockedIds.Add($id)
+        $failed++
+        continue
+    }
+    $liveChildren = @($live.childIds | Where-Object { -not $deletedIds.Contains([string]$_) })
+    if (-not [bool]$live.exists) {
+        Write-ToolkitMessage -Kind Warning -Text "  - ${id}：已不存在，跳过"
+        [void]$blockedIds.Add($id)
+        $skipped++
+        continue
+    }
+    if ([bool]$live.isPinned -or [int64]$live.updatedAt -ge $cutoffUnix -or $liveChildren.Count -gt 0) {
+        Write-ToolkitMessage -Kind Warning -Text "  - ${id}：计划执行期间状态变化（置顶/近期活动/新增子线程），跳过"
         [void]$blockedIds.Add($id)
         $skipped++
         continue
@@ -490,12 +576,14 @@ foreach ($id in $plan.DeleteOrder) {
         continue
     }
     Write-ToolkitMessage -Kind Success -Text ("  ✓ {0} 已删除（{1}）" -f $id, (Format-CleanBytes -Bytes $bytes))
+    [void]$deletedIds.Add($id)
     $deleted++
     $freedBytes += $bytes
 }
 
 $freedText = Format-CleanBytes -Bytes $freedBytes
-Write-ToolkitMessage -Kind Success -Text ("Codex 会话清理完成：删除 {0} 个，释放 {1}，跳过 {2} 个，失败 {3} 个" -f $deleted, $freedText, $skipped, $failed)
+$codexSummaryKind = if ($failed -gt 0) { 'Warning' } else { 'Success' }
+Write-ToolkitMessage -Kind $codexSummaryKind -Text ("Codex 会话清理完成：删除 {0} 个，释放 {1}，跳过 {2} 个，失败 {3} 个" -f $deleted, $freedText, $skipped, $failed)
 Write-CodexApplyLog -Apply $applyFlag -Text ("清理 $Days 天前 Codex 会话：删除 {0} 个，释放 {1}，跳过 {2} 个，失败 {3} 个" -f $deleted, $freedText, $skipped, $failed)
 
 if ($failed -gt 0) { exit 1 }
